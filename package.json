@@ -5,10 +5,11 @@
     "build-css": "tailwindcss -i ./app/static/css/src/input.css -o ./app/static/css/dist/output.css",
     "build-css-live": "tailwindcss -i ./app/static/css/src/input.css -o ./app/static/css/dist/output.css --watch"
   },
-  "devDependencies": {
-    "tailwindcss": "^3.4.17"
-  },
   "dependencies": {
     "flowbite": "^4.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.3.5",
+    "tailwindcss": "^4.3.5"
   }
 }
