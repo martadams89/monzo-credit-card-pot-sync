@@ -5,7 +5,6 @@
     ".": {
       "release-type": "simple",
       "package-name": "monzo-credit-card-pot-sync",
-      "release-as": "1.0.0",
       "include-component-in-tag": false,
       "changelog-path": "CHANGELOG.md"
     }
