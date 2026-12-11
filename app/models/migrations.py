@@ -3,6 +3,7 @@ import logging
 from sqlalchemy import inspect, text
 
 from app.models import (  # noqa: F401 - registers these tables for create_all
+    excluded_transaction,
     passkey,
     sync_run,
 )

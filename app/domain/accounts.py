@@ -5,6 +5,7 @@ from urllib import parse
 
 import requests as r
 
+from app.domain import exclusions as excl
 from app.errors import AuthException, PotNotFoundError, PotTransferError
 
 log = logging.getLogger("account")
@@ -387,6 +388,15 @@ class TrueLayerAccount(Account):
             type="truelayer",
             icon_name=icon
         )
+        # Excluded transactions (app.domain.exclusions) still in force for this
+        # connection, and refunds that already ended earlier ones; both loaded by the
+        # sync. ``exclusion_outcomes`` holds what the latest balance found for each.
+        self.exclusions = []
+        self.claimed_refunds = []
+        self.exclusion_outcomes = []
+        # Settled transactions read while checking exclusions. A sync works out the
+        # balance several times a run, and these don't change between them.
+        self._settled_cache = {}
 
     def ping(self) -> int | None:
         """Check the connection and return when its consent expires (epoch seconds),
@@ -431,32 +441,49 @@ class TrueLayerAccount(Account):
         last_digits = card.get("partial_card_number")
         return f"card '{name}' ending {last_digits}" if last_digits else f"card '{name}'"
 
-    def get_pending_transactions(self, card_id: str) -> list:
+    def get_pending_transaction_details(self, card_id: str) -> list[excl.CardTransaction]:
         response = r.get(f"{self.auth_provider.api_url}/data/v1/cards/{card_id}/transactions/pending", headers=self.get_auth_header())
         self._raise_for_status(response, f"pending transactions of card {card_id}")
-        transactions = response.json()["results"]
-        return [self._signed_pending_amount(txn) for txn in transactions] if transactions else []
+        transactions = response.json()["results"] or []
+        return [excl.parse_transaction(txn, card_id, pending=True) for txn in transactions]
+
+    def get_pending_transactions(self, card_id: str) -> list:
+        """Pending amounts in pounds, charge-positive and credit-negative."""
+        return [txn.amount / 100 for txn in self.get_pending_transaction_details(card_id)]
+
+    def get_transactions(self, card_id: str, since: int, until: int | None = None) -> list[excl.CardTransaction]:
+        """Settled transactions of a card made on or after ``since`` (epoch seconds),
+        going back no further than providers keep history for."""
+        now = int(time())
+        since = max(since, now - excl.HISTORY_DAYS * excl.DAY)
+        query = parse.urlencode({
+            "from": datetime.datetime.fromtimestamp(since, tz=datetime.UTC).strftime("%Y-%m-%d"),
+            "to": datetime.datetime.fromtimestamp(until or now, tz=datetime.UTC).strftime("%Y-%m-%d"),
+        })
+        response = r.get(
+            f"{self.auth_provider.api_url}/data/v1/cards/{card_id}/transactions?{query}",
+            headers=self.get_auth_header(),
+        )
+        self._raise_for_status(response, f"transactions of card {card_id}")
+        transactions = response.json()["results"] or []
+        return [excl.parse_transaction(txn, card_id, pending=False) for txn in transactions]
+
+    # Providers (as TrueLayer names them on a card) whose balance used here includes
+    # pending charges: added from the pending list for Amex and Lloyds, and already
+    # in Halifax's available credit. A pending charge on any other card isn't counted
+    # yet, so it can only be excluded once it has settled.
+    PENDING_CHARGE_CARD_PROVIDERS = ("AMEX", "LLOYDS", "HALIFAX")
+    PENDING_CREDIT_CARD_PROVIDERS = ("AMEX", "LLOYDS")
 
     @staticmethod
-    def _signed_pending_amount(txn: dict) -> float:
-        """Return a pending amount as charge-positive, credit-negative, in whole pence.
+    def card_provider(card: dict) -> str | None:
+        return (card.get("provider") or {}).get("display_name")
 
-        Charges add to what is owed and must be positive; refunds and payments
-        reduce it and must be negative. The sign normally comes from the amount
-        itself, but where the provider labels the transaction DEBIT or CREDIT
-        that label wins, so a credit reported with a positive amount is not
-        counted as a charge (and vice versa).
-        """
-        # round() rather than ceil(): ceil turns float noise such as 1.1 * 100 ==
-        # 110.00000000000001 into an extra penny, and rounds charges and credits
-        # in opposite directions.
-        pence = round(float(txn["amount"]) * 100)
-        transaction_type = str(txn.get("transaction_type") or "").upper()
-        if transaction_type == "CREDIT":
-            pence = -abs(pence)
-        elif transaction_type == "DEBIT":
-            pence = abs(pence)
-        return pence / 100
+    def counts_pending_charges(self, card: dict) -> bool:
+        return self.card_provider(card) in self.PENDING_CHARGE_CARD_PROVIDERS
+
+    def counts_pending_credits(self, card: dict) -> bool:
+        return self.card_provider(card) in self.PENDING_CREDIT_CARD_PROVIDERS and self.include_pending_credits
 
     @property
     def supports_pending_credits(self) -> bool:
@@ -491,6 +518,58 @@ class TrueLayerAccount(Account):
         log.info(f"{label} - Total Balance: £{adjusted_balance_pence / 100:.2f}")
         return adjusted_balance_pence / 100
 
+    def exclusions_for_card(self, card_id: str, card_ids: list) -> list:
+        # A reconnected card can come back with a new id. With only one card on the
+        # connection there's no doubt which card an exclusion belongs to.
+        return [
+            e for e in self.exclusions
+            if e.active and (e.card_id == card_id or (e.card_id not in card_ids and len(card_ids) == 1))
+        ]
+
+    def _balance_less_exclusions(self, card: dict, card_ids: list, balance: float, pending: list | None) -> float:
+        """Take this card's excluded transactions off its balance (app.domain.exclusions)."""
+        card_id = card["account_id"]
+        exclusions = self.exclusions_for_card(card_id, card_ids)
+        if not exclusions:
+            return balance
+        if pending is None:
+            pending = self.get_pending_transaction_details(card_id)
+        since = min(e.transaction_at for e in exclusions) - excl.MATCH_BEFORE
+        cache_key = (card_id, since // excl.DAY)
+        try:
+            if cache_key not in self._settled_cache:
+                self._settled_cache[cache_key] = self.get_transactions(card_id, since)
+            settled = self._settled_cache[cache_key]
+        except r.RequestException as e:
+            # Leave each exclusion as it was last seen rather than skip the card.
+            log.warning(f"Could not check the excluded transactions of {self._describe_card(card)} ({e}); using what was seen last time")
+            settled = None
+        outcomes = excl.review(
+            exclusions,
+            pending,
+            settled,
+            now=int(time()),
+            counts_pending_charges=self.counts_pending_charges(card),
+            counts_pending_credits=self.counts_pending_credits(card),
+            claimed=self.claimed_refunds,
+        )
+        for outcome in outcomes:
+            if outcome.exclusion.card_id != card_id:
+                outcome.card_id = card_id
+        self.exclusion_outcomes.extend(outcomes)
+        excluded_pence = sum(o.exclusion.amount for o in outcomes if o.counted)
+        counted = sum(1 for o in outcomes if o.counted)
+        log.info(f"{self.type} - Excluded transactions: £{excluded_pence / 100:.2f} ({counted} of {len(outcomes)} taken off the balance)")
+        for outcome in outcomes:
+            if not outcome.counted and outcome.end_reason is None:
+                log.info(f"{self.type} - Excluded charge of £{outcome.exclusion.amount / 100:.2f} is not on the card balance right now, so nothing is taken off for it")
+        return (round(balance * 100) - excluded_pence) / 100
+
+    @property
+    def excluded_amount(self) -> int:
+        """Pence taken off the balance for excluded transactions by the latest balance."""
+        return sum(o.exclusion.amount for o in self.exclusion_outcomes if o.counted)
+
     def get_total_balance(self, force_refresh=False) -> int:
         # If we have a cached balance and not forcing a refresh, return it without
         # calling the API.
@@ -499,10 +578,13 @@ class TrueLayerAccount(Account):
 
         total_balance = 0.0
         cards = self.get_cards()
+        card_ids = [card["account_id"] for card in cards]
+        self.exclusion_outcomes = []
 
         for card in cards:
             card_id = card["account_id"]
             provider = card.get("provider", {}).get("display_name")
+            pending = None
 
             # Fetch balance data once for all providers
             balance_response = r.get(f"{self.auth_provider.api_url}/data/v1/cards/{card_id}/balance", headers=self.get_auth_header())
@@ -513,10 +595,12 @@ class TrueLayerAccount(Account):
             balance = round(balance_data.get("current", 0) * 100) / 100
 
             if provider in ["AMEX"]:
-                balance = self._balance_with_pending("Amex Card", balance, self.get_pending_transactions(card_id))
+                pending = self.get_pending_transaction_details(card_id)
+                balance = self._balance_with_pending("Amex Card", balance, [t.amount / 100 for t in pending])
 
             if provider in ["BARCLAYCARD"]:
-                pending_transactions = self.get_pending_transactions(card_id)
+                pending = self.get_pending_transaction_details(card_id)
+                pending_transactions = [t.amount / 100 for t in pending]
 
                 # Separate charges and payments/refunds
                 pending_charges = round(sum(txn for txn in pending_transactions if txn > 0) * 100) / 100
@@ -546,7 +630,10 @@ class TrueLayerAccount(Account):
                 balance = round(balance_owed * 100) / 100
 
             if provider in ["LLOYDS"]:
-                balance = self._balance_with_pending("Lloyds Card", balance, self.get_pending_transactions(card_id))
+                pending = self.get_pending_transaction_details(card_id)
+                balance = self._balance_with_pending("Lloyds Card", balance, [t.amount / 100 for t in pending])
+
+            balance = self._balance_less_exclusions(card, card_ids, balance, pending)
 
             # A card in credit (overpaid, or pending credits exceeding what is owed)
             # owes nothing. A negative figure would otherwise eat into the amounts owed

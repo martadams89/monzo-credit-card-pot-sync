@@ -4,6 +4,7 @@ from sqlalchemy.exc import NoResultFound
 
 from app.domain.accounts import Account, MonzoAccount, TrueLayerAccount
 from app.models.account import AccountModel
+from app.models.excluded_transaction import ExcludedTransactionModel
 
 
 class SqlAlchemyAccountRepository:
@@ -219,6 +220,9 @@ class SqlAlchemyAccountRepository:
 
     def delete(self, type: str) -> None:
         self._session.query(AccountModel).filter_by(type=type).delete()
+        # A connection's excluded transactions go with it; a new connection with the
+        # same name starts without them.
+        self._session.query(ExcludedTransactionModel).filter_by(account_type=type).delete()
         self._session.commit()
 
     def update_credit_account_fields(self, account_type: str, pot_id: str,

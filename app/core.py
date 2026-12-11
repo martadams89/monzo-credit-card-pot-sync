@@ -12,6 +12,8 @@ SECTION 2: RETRIEVE AND VALIDATE CREDIT ACCOUNTS
 
 SECTION 3: CALCULATE BALANCE DIFFERENTIALS PER POT
     - Build a mapping of pots with their live balance minus credit card balances.
+    - Card balances leave out excluded transactions; exclusions that a refund or
+      their end date has ended are saved and the user is told.
 
 SECTION 4: REFRESH PERSISTED ACCOUNT DATA
     - Reload each credit account's persisted fields (cooldown, prev_balance).
@@ -44,17 +46,20 @@ from sqlalchemy.exc import NoResultFound, SQLAlchemyError
 
 from app import sync_status
 from app.config import Config
+from app.domain import exclusions as excl
 from app.domain.accounts import MonzoAccount, TrueLayerAccount
 from app.domain.settings import Setting
 from app.errors import AuthException
 from app.extensions import db, scheduler
 from app.models.account_repository import SqlAlchemyAccountRepository
+from app.models.exclusion_repository import SqlAlchemyExclusionRepository
 from app.models.setting_repository import SqlAlchemySettingRepository
 from app.utils.sync_log import record_sync_run
 
 log = logging.getLogger("core")
 account_repository = SqlAlchemyAccountRepository(db)
 settings_repository = SqlAlchemySettingRepository(db)
+exclusion_repository = SqlAlchemyExclusionRepository(db)
 
 # Remind the user to reconnect a card (or Monzo) this long before its consent
 # expires, at most once a day.
@@ -64,6 +69,10 @@ CONSENT_REMINDER_INTERVAL = 24 * 3600
 # Tell the user once a card has been skipped this long because its balance can't be
 # read, so a card the sync keeps skipping doesn't go unnoticed.
 BALANCE_UNAVAILABLE_NOTIFY_AFTER = 24 * 3600
+
+# How long ended exclusions are kept: shown on the Transactions page for a while,
+# and remembered so the refund that ended one can't end another.
+ENDED_EXCLUSION_RETENTION = 90 * 86400
 
 
 def _app_link(path: str) -> str | None:
@@ -160,6 +169,107 @@ def _record_balance_available(credit_account, monzo_account) -> None:
         log.error(f"Failed to send the balance notification for {credit_account.type}: {e}")
 
 
+def _load_exclusions(credit_accounts) -> None:
+    """Give each card connection its excluded transactions for this run."""
+    now = int(time())
+    try:
+        exclusion_repository.purge_ended(now - ENDED_EXCLUSION_RETENTION)
+        for credit_account in credit_accounts:
+            credit_account.exclusions = exclusion_repository.active(credit_account.type)
+            credit_account.claimed_refunds = exclusion_repository.refunded_since(
+                credit_account.type, now - ENDED_EXCLUSION_RETENTION
+            )
+    except SQLAlchemyError as e:
+        db.session.rollback()
+        log.error(f"Could not load excluded transactions; syncing without them: {e}")
+
+
+def _pounds(pence: int) -> str:
+    return f"£{pence / 100:,.2f}"
+
+
+def _exclusion_ended_message(credit_account, outcome) -> tuple[str, str]:
+    exclusion = outcome.exclusion
+    merchant = excl.describe(exclusion)
+    amount = _pounds(exclusion.amount)
+    if outcome.end_reason == excl.REFUNDED:
+        refunded = -outcome.refund.amount
+        if refunded >= exclusion.amount:
+            return (
+                f"{merchant} refund arrived",
+                f"The {amount} charge you excluded on {credit_account.type} has been refunded, so it no longer needs excluding.",
+            )
+        return (
+            f"{merchant} refund arrived",
+            (
+                f"{_pounds(refunded)} of the {amount} charge you excluded on {credit_account.type} has been refunded. "
+                f"The other {_pounds(exclusion.amount - refunded)} is counted again, so the pot will be topped up to cover it."
+            ),
+        )
+    return (
+        f"{merchant} is counted again",
+        (
+            f"The {amount} charge you excluded on {credit_account.type} has reached its end date, so the pot will be "
+            "topped up to cover it. Exclude it again on the Transactions page if you're still waiting for a refund."
+        ),
+    )
+
+
+def _save_exclusion_outcomes(credit_account, monzo_account) -> None:
+    """Record what the latest card balance found for each excluded transaction: where
+    its charge is now, and whether a refund or its end date has ended it."""
+    if not credit_account.exclusion_outcomes:
+        return
+    now = int(time())
+    ended = set()
+    for outcome in credit_account.exclusion_outcomes:
+        exclusion = outcome.exclusion
+        try:
+            if outcome.end_reason:
+                exclusion_repository.end(exclusion.id, outcome.end_reason, now, refund=outcome.refund)
+            elif (
+                outcome.state != exclusion.state
+                or outcome.card_id
+                or (outcome.transaction is not None and outcome.transaction.id != exclusion.transaction_id)
+            ):
+                exclusion_repository.record_seen(exclusion.id, outcome.state, outcome.transaction, outcome.card_id)
+                exclusion.state = outcome.state
+                if outcome.transaction is not None and outcome.transaction.id:
+                    exclusion.transaction_id = outcome.transaction.id
+                if outcome.card_id:
+                    exclusion.card_id = outcome.card_id
+        except SQLAlchemyError as e:
+            db.session.rollback()
+            log.error(f"Could not save excluded transaction {exclusion.id} for {credit_account.type}: {e}")
+            continue
+        if not outcome.end_reason:
+            continue
+        ended.add(exclusion.id)
+        exclusion.ended_at, exclusion.end_reason = now, outcome.end_reason
+        if outcome.end_reason == excl.REFUNDED:
+            # The rest of this run must see the refund as used, or it would end
+            # another exclusion the next time the balance is worked out.
+            exclusion.refund_transaction_id = outcome.refund.id
+            exclusion.refund_amount = -outcome.refund.amount
+            exclusion.refund_at = outcome.refund.timestamp
+            credit_account.claimed_refunds.append(exclusion)
+            log.info(
+                f"{credit_account.type}: a refund of {_pounds(-outcome.refund.amount)} from {excl.describe(exclusion)} "
+                f"arrived; the excluded {_pounds(exclusion.amount)} charge is counted again"
+            )
+        else:
+            log.info(
+                f"{credit_account.type}: the excluded {_pounds(exclusion.amount)} charge at {excl.describe(exclusion)} "
+                "reached its end date and is counted again"
+            )
+        title, message = _exclusion_ended_message(credit_account, outcome)
+        try:
+            monzo_account.send_notification(title, message, url=_app_link("/transactions/"))
+        except Exception as e:  # noqa: BLE001 - a failed notification must not stop the sync
+            log.error(f"Failed to send the excluded transaction notification for {credit_account.type}: {e}")
+    credit_account.exclusions = [e for e in credit_account.exclusions if e.id not in ended]
+
+
 def _snapshot_status(monzo_account, credit_accounts) -> None:
     """Save each card's latest figures for the home page dashboard."""
     pots = {}
@@ -186,6 +296,7 @@ def _snapshot_status(monzo_account, credit_accounts) -> None:
             "pot_balance": pot.get("balance"),
             "cooldown_until": credit_account.cooldown_until,
             "consent_expires_at": credit_account.consent_expires_at,
+            "excluded": credit_account.excluded_amount,
         })
     sync_status.save(accounts, time())
 
@@ -263,6 +374,7 @@ def _sync_balance():
                         )
                     account_repository.delete(credit_account.type)
         credit_accounts = [account for account in credit_accounts if account not in unhealthy_accounts]
+        _load_exclusions(credit_accounts)
 
         if (monzo_account is None or len(credit_accounts) == 0):
             log.info("Either Monzo connection is invalid, or there are no valid credit card connections; exiting sync loop")
@@ -307,6 +419,7 @@ def _sync_balance():
                 _record_balance_unavailable(credit_account, monzo_account)
                 continue
             _record_balance_available(credit_account, monzo_account)
+            _save_exclusion_outcomes(credit_account, monzo_account)
             log.info(f"{credit_account.type} card balance is £{credit_balance / 100:.2f}")
             pot_balance_map[credit_account.pot_id]['balance'] -= credit_balance
         credit_accounts = [account for account in credit_accounts if account not in unavailable_accounts]

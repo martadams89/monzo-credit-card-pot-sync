@@ -76,6 +76,7 @@ def index():
             "cooldown_until": account.cooldown_until if account.cooldown_until and account.cooldown_until > now else None,
             "consent_expires_at": expires,
             "reconnect_soon": expires is not None and expires - now < RECONNECT_WARNING_DAYS * 86400,
+            "excluded": seen.get("excluded") or 0,
         })
 
     return render_template(

@@ -24,6 +24,7 @@ This project provides a robust system to keep your Monzo pot in sync with your c
     - If override spending is enabled while a cooldown is active and the card balance increases, the additional difference is deposited immediately.
     - The original shortfall remains under cooldown and will be addressed upon expiration.
 - **Dashboard:** The home page shows each card's balance, its pot, whether the pot is in sync (or short/over and by how much), any cooldown and when it ends, and when the last sync ran. Until everything is connected it shows a setup checklist instead. **Sync now** runs a sync straight away.
+- **Exclude Transactions:** The **Transactions** page lists each card's last 30 days of transactions. **Exclude** a charge you expect to get back, such as an order you're likely to return, and the pot isn't topped up for it (or, if it already was, the money goes back to your current account). It's counted again when the refund arrives, after 30 days, or when you press **Include again**. See [Excluding transactions](#excluding-transactions).
 - **Per-card Cooldown:** Each card can have its own cooldown on the Accounts page (for example 72 hours for a direct debit that takes a day or more to clear), falling back to **Deposit Cooldown** in Settings.
 - **Reconnect Reminders:** Open banking consent lasts at most 90 days. Pot Sync reads each card's expiry from TrueLayer, shows it on the Accounts page and dashboard, and sends a Monzo notification (at most once a day) in the week before it runs out. **Reconnect** re-authorises the existing connection, keeping its pot and settings.
     - Monzo also asks you to approve Pot Sync again every 90 days, but doesn't say when, so the 90 days are counted from when you last connected Monzo. Monzo gets the same reminder and a **Reconnect** button.
@@ -40,6 +41,25 @@ This project provides a robust system to keep your Monzo pot in sync with your c
 For American Express and Lloyds, pending transactions are taken into account to calculate the true balance: pending charges are added, and pending refunds and payments are taken off, so the pot is neither short while a charge is pending nor over-funded while a refund is pending. Each Amex or Lloyds connection has a **Count pending refunds & payments** toggle on the Accounts page (on by default): switch it off for a connection if its provider takes a payment off the balance while it is still pending, which would otherwise count it twice. Barclaycard adds pending charges to its balance quickly, so its reported balance is used as is. Halifax balances are worked out as credit limit minus available credit.
 
 A card that is in credit (overpaid, or with pending refunds larger than what is owed) counts as £0 owed, so it never reduces the amount set aside for your other cards.
+
+## Excluding transactions
+
+Open **Transactions**, find the charge and press **Exclude**. From the next sync, which starts straight away, the card's balance is worked out without it, so no money moves into the pot for it. If the pot had already been topped up for it, that amount goes back to your current account. The home page shows how much of each card's balance is left out.
+
+An exclusion ends, and the charge is counted again, when:
+
+- **A refund from the same merchant arrives** on the card (matched on the first word of the merchant's name, so "ASOS.COM LTD" and "ASOS REFUND" match). A partial refund ends it too: the part you kept is then covered. A refund that was already on the card when you excluded the charge doesn't count, and one refund only ever ends one exclusion.
+- **It reaches its end date**, 30 days after you excluded it. **Extend 30 days** pushes that back, up to 80 days after the charge was made, after which it will be on a statement that has to be paid.
+- **You press Include again**, for example because you're keeping the order.
+
+Pot Sync sends a Monzo notification when a refund or the end date ends an exclusion, because the pot may then change.
+
+A few details:
+
+- A charge often gets a new transaction ID once it moves from pending to settled. Pot Sync follows it across by amount, merchant and date, so the exclusion carries on.
+- An excluded charge only comes off the balance while it's actually counted in it. If a pending charge disappears (for example a cancelled order), nothing is taken off for it, so the pot is never left short.
+- Pending charges can be excluded on American Express, Lloyds and Halifax, whose balances here include pending charges. On other cards, a charge can be excluded once it has settled.
+- Only charges from the last 30 days are listed. The page uses each card's current connection and never refreshes it itself. If a connection has just expired, its transactions show again after the next sync.
 
 ## Security
 

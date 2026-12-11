@@ -131,3 +131,14 @@ def test_migration_is_idempotent(tmp_path, caplog):
         migrate_database(db)
         assert "Adding account_model" not in caplog.text
         assert NEW_COLUMNS <= set(_columns())
+
+
+def test_existing_database_gains_the_excluded_transaction_table(tmp_path):
+    path = tmp_path / "legacy.db"
+    _legacy_database(path)
+
+    app = _app(path)
+
+    with app.app_context():
+        assert "excluded_transaction" in inspect(db.engine).get_table_names()
+        assert db.session.get(AccountModel, 1).prev_balance == 4200

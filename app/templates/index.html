@@ -80,6 +80,9 @@
                 <dt class="text-gray-500 dark:text-gray-400 min-w-0 truncate" title="{{ card.pot_name or 'Pot' }}">{{ card.pot_name or 'Pot' }}</dt>
                 <dd class="text-right font-medium text-gray-900 dark:text-white">{{ money(card.pot_balance) }}</dd>
             </dl>
+            {% if card.excluded %}
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Leaves out {{ money(card.excluded) }} of excluded charges &middot; <a class="underline" href="{{ url_for('transactions.index') }}">Transactions</a></p>
+            {% endif %}
             {% if card.shared_with %}
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">Pot shared with {{ card.shared_with|join(', ') }}; compared with their combined balance.</p>
             {% endif %}

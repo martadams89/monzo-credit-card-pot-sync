@@ -66,6 +66,7 @@ def create_app(test_config=None):
     from .web.pots import pots_bp
     from .web.security_settings import security_bp
     from .web.settings import settings_bp
+    from .web.transactions import transactions_bp
 
     # Version static assets by content so browsers and proxies fetch the new
     # stylesheet after an upgrade instead of reusing a cached one that lacks the
@@ -79,6 +80,7 @@ def create_app(test_config=None):
     app.register_blueprint(home_bp)
     app.register_blueprint(accounts_bp, url_prefix="/accounts")
     app.register_blueprint(pots_bp, url_prefix="/pots")
+    app.register_blueprint(transactions_bp, url_prefix="/transactions")
     app.register_blueprint(auth_bp, url_prefix="/auth")
     app.register_blueprint(settings_bp, url_prefix="/settings")
     app.register_blueprint(logs_bp, url_prefix="/logs")

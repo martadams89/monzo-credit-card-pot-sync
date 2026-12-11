@@ -1,0 +1,122 @@
+{% extends 'base.html' %}
+
+{% macro amount(pence) %}{% if pence < 0 %}<span class="text-green-700 dark:text-green-400">+{{ (-pence)|pounds }}</span>{% else %}{{ pence|pounds }}{% endif %}{% endmacro %}
+
+{% block content %}
+<div class="w-full max-w-screen-md">
+    <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">Transactions</h1>
+    <p class="mt-1 mb-6 text-sm text-gray-500 dark:text-gray-400">
+        Exclude a charge you expect to get back, such as an order you plan to return, and the pot won't be topped up for it.
+        It's counted again when a refund from the same merchant arrives, after {{ exclusion_days }} days, or when you include it again.
+    </p>
+
+    {% if excluded %}
+    <section class="mb-8">
+        <h2 class="mb-2 text-lg font-semibold text-gray-900 dark:text-white">Excluded</h2>
+        <ul class="bg-white border border-gray-200 divide-y divide-gray-200 rounded-lg shadow-sm dark:bg-gray-800 dark:border-gray-700 dark:divide-gray-700">
+            {% for entry in excluded %}
+            {% set item = entry.item %}
+            <li class="flex flex-wrap items-center gap-x-3 gap-y-2 p-3">
+                {% if entry.icon %}<img class="h-5 shrink-0" src="{{ url_for('static', filename='img/') }}{{ entry.icon }}" alt="" />{% endif %}
+                <div class="flex-1 min-w-0">
+                    <p class="text-sm font-medium text-gray-900 truncate dark:text-white" title="{{ item.description }}">{{ item.description or 'Charge' }}</p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{ item.account_type }} &middot; {{ item.transaction_at|short_date }} &middot;
+                        {% if item.state == 'missing' %}<span class="text-orange-700 dark:text-orange-300">Not on the card right now, so nothing is taken off</span>
+                        {% elif item.state == 'pending' %}Pending{% else %}Settled{% endif %}
+                        &middot; Ends {{ item.expires_at|relative_time }}
+                    </p>
+                </div>
+                <span class="text-sm font-semibold text-gray-900 dark:text-white">{{ item.amount|pounds }}</span>
+                <div class="flex w-full gap-2 sm:w-auto">
+                    {% if entry.can_extend %}
+                    <form action="{{ url_for('transactions.extend') }}" method="post" class="flex-1 sm:flex-none">
+                        <input type="hidden" name="exclusion_id" value="{{ item.id }}" />
+                        <button type="submit" class="w-full px-3 py-1.5 text-sm font-medium text-blue-700 border border-blue-700 rounded-lg hover:bg-blue-50 dark:text-blue-400 dark:border-blue-400 dark:hover:bg-gray-700">Extend {{ exclusion_days }} days</button>
+                    </form>
+                    {% endif %}
+                    <form action="{{ url_for('transactions.include') }}" method="post" class="flex-1 sm:flex-none">
+                        <input type="hidden" name="exclusion_id" value="{{ item.id }}" />
+                        <button type="submit" class="w-full px-3 py-1.5 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 focus:ring-4 focus:outline-none focus:ring-blue-300 dark:bg-blue-600 dark:hover:bg-blue-700 dark:focus:ring-blue-800">Include again</button>
+                    </form>
+                </div>
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+
+    {% if not sections %}
+    <p class="text-sm text-gray-500 dark:text-gray-400">
+        <a class="underline" href="{{ url_for('accounts.add_account') }}">Connect a credit card</a> to see its transactions here.
+    </p>
+    {% endif %}
+
+    {% for section in sections %}
+    <section class="mb-8">
+        <h2 class="flex items-center gap-3 mb-2 text-lg font-semibold text-gray-900 dark:text-white">
+            <img class="h-6 shrink-0" src="{{ url_for('static', filename='img/') }}{{ section.icon }}" alt="" />
+            <span class="flex-1 min-w-0 break-words">{{ section.type }}</span>
+        </h2>
+        {% if section.error %}
+        <p class="text-sm text-orange-700 dark:text-orange-300">{{ section.error }}</p>
+        {% elif not section.rows %}
+        <p class="text-sm text-gray-500 dark:text-gray-400">No transactions in the last {{ list_days }} days.</p>
+        {% else %}
+        <ul class="bg-white border border-gray-200 divide-y divide-gray-200 rounded-lg shadow-sm dark:bg-gray-800 dark:border-gray-700 dark:divide-gray-700">
+            {% for row in section.rows %}
+            {% set txn = row.txn %}
+            <li class="flex items-center gap-3 p-3">
+                <div class="flex-1 min-w-0">
+                    <p class="text-sm font-medium text-gray-900 truncate dark:text-white" title="{{ txn.description }}">{{ txn.description or 'Transaction' }}</p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {{ txn.timestamp|short_date }}{% if txn.pending %} &middot; Pending{% endif %}{% if row.card_label %} &middot; {{ row.card_label }}{% endif %}
+                    </p>
+                </div>
+                <span class="text-sm font-medium text-gray-900 whitespace-nowrap dark:text-white">{{ amount(txn.amount) }}</span>
+                <div class="flex justify-end shrink-0 w-24">
+                    {% if row.excluded %}
+                    <span class="px-2 py-0.5 text-xs rounded bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200">Excluded</span>
+                    {% elif row.can_exclude %}
+                    <form action="{{ url_for('transactions.exclude') }}" method="post">
+                        <input type="hidden" name="account_type" value="{{ section.type }}" />
+                        <input type="hidden" name="card_id" value="{{ row.card_id }}" />
+                        <input type="hidden" name="transaction_id" value="{{ txn.id }}" />
+                        <button type="submit" class="px-3 py-1.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 focus:ring-4 focus:outline-none focus:ring-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700 dark:focus:ring-gray-700">Exclude</button>
+                    </form>
+                    {% elif row.wait_to_settle %}
+                    <span class="text-xs text-right text-gray-500 dark:text-gray-400">Exclude once settled</span>
+                    {% endif %}
+                </div>
+            </li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+    </section>
+    {% endfor %}
+
+    {% if ended %}
+    <section class="mb-8">
+        <h2 class="mb-2 text-lg font-semibold text-gray-900 dark:text-white">Recently ended</h2>
+        <ul class="bg-white border border-gray-200 divide-y divide-gray-200 rounded-lg shadow-sm dark:bg-gray-800 dark:border-gray-700 dark:divide-gray-700">
+            {% for entry in ended %}
+            {% set item = entry.item %}
+            <li class="flex items-center gap-3 p-3">
+                {% if entry.icon %}<img class="h-5 shrink-0" src="{{ url_for('static', filename='img/') }}{{ entry.icon }}" alt="" />{% endif %}
+                <div class="flex-1 min-w-0">
+                    <p class="text-sm font-medium text-gray-900 truncate dark:text-white" title="{{ item.description }}">{{ item.description or 'Charge' }}</p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400">
+                        {% if item.end_reason == 'refunded' %}Refund of {{ item.refund_amount|pounds }} arrived
+                        {% elif item.end_reason == 'expired' %}Reached its end date
+                        {% else %}Included again{% endif %}
+                        {{ item.ended_at|relative_time }}
+                    </p>
+                </div>
+                <span class="text-sm text-gray-500 dark:text-gray-400">{{ item.amount|pounds }}</span>
+            </li>
+            {% endfor %}
+        </ul>
+    </section>
+    {% endif %}
+</div>
+{% endblock %}

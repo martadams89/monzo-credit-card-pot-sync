@@ -395,6 +395,7 @@ def test_snapshot_saved_at_the_end_of_a_run(steady, requests_mock):
             "pot_balance": 1500,  # after the run's deposit
             "cooldown_until": None,
             "consent_expires_at": expires,
+            "excluded": 0,
         }
     ]
 
@@ -444,6 +445,7 @@ class _FakeCard:
         self.pot_id = pot_id
         self.cooldown_until = None
         self.consent_expires_at = None
+        self.excluded_amount = 0
         self._balance = balance
 
     def get_total_balance(self, force_refresh=False):
