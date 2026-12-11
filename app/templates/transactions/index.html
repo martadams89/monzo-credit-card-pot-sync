@@ -2,6 +2,8 @@
 
 {% macro amount(pence) %}{% if pence < 0 %}<span class="text-green-700 dark:text-green-400">+{{ (-pence)|pounds }}</span>{% else %}{{ pence|pounds }}{% endif %}{% endmacro %}
 
+{% set field = "bg-gray-50 border border-gray-300 text-gray-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block w-full p-2.5 dark:bg-gray-700 dark:border-gray-600 dark:placeholder-gray-400 dark:text-white" %}
+
 {% block content %}
 <div class="w-full max-w-screen-md">
     <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">Transactions</h1>
@@ -12,7 +14,12 @@
 
     {% if excluded %}
     <section class="mb-8">
-        <h2 class="mb-2 text-lg font-semibold text-gray-900 dark:text-white">Excluded</h2>
+        <h2 class="flex flex-wrap items-baseline gap-x-2 mb-2 text-lg font-semibold text-gray-900 dark:text-white">
+            Excluded
+            <span class="text-sm font-normal text-gray-500 dark:text-gray-400">
+                {{ excluded|length }} charge{{ '' if excluded|length == 1 else 's' }}{% if excluded_total %} &middot; {{ excluded_total|pounds }} not covered by the pot{% endif %}
+            </span>
+        </h2>
         <ul class="bg-white border border-gray-200 divide-y divide-gray-200 rounded-lg shadow-sm dark:bg-gray-800 dark:border-gray-700 dark:divide-gray-700">
             {% for entry in excluded %}
             {% set item = entry.item %}
@@ -32,11 +39,13 @@
                     {% if entry.can_extend %}
                     <form action="{{ url_for('transactions.extend') }}" method="post" class="flex-1 sm:flex-none">
                         <input type="hidden" name="exclusion_id" value="{{ item.id }}" />
+                        <input type="hidden" name="back" value="{{ back }}" />
                         <button type="submit" class="w-full px-3 py-1.5 text-sm font-medium text-blue-700 border border-blue-700 rounded-lg hover:bg-blue-50 dark:text-blue-400 dark:border-blue-400 dark:hover:bg-gray-700">Extend {{ exclusion_days }} days</button>
                     </form>
                     {% endif %}
                     <form action="{{ url_for('transactions.include') }}" method="post" class="flex-1 sm:flex-none">
                         <input type="hidden" name="exclusion_id" value="{{ item.id }}" />
+                        <input type="hidden" name="back" value="{{ back }}" />
                         <button type="submit" class="w-full px-3 py-1.5 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 focus:ring-4 focus:outline-none focus:ring-blue-300 dark:bg-blue-600 dark:hover:bg-blue-700 dark:focus:ring-blue-800">Include again</button>
                     </form>
                 </div>
@@ -46,54 +55,128 @@
     </section>
     {% endif %}
 
-    {% if not sections %}
+    {% if not has_accounts %}
     <p class="text-sm text-gray-500 dark:text-gray-400">
         <a class="underline" href="{{ url_for('accounts.add_account') }}">Connect a credit card</a> to see its transactions here.
     </p>
-    {% endif %}
-
-    {% for section in sections %}
+    {% else %}
     <section class="mb-8">
-        <h2 class="flex items-center gap-3 mb-2 text-lg font-semibold text-gray-900 dark:text-white">
-            <img class="h-6 shrink-0" src="{{ url_for('static', filename='img/') }}{{ section.icon }}" alt="" />
-            <span class="flex-1 min-w-0 break-words">{{ section.type }}</span>
-        </h2>
-        {% if section.error %}
-        <p class="text-sm text-orange-700 dark:text-orange-300">{{ section.error }}</p>
-        {% elif not section.rows %}
-        <p class="text-sm text-gray-500 dark:text-gray-400">No transactions in the last {{ list_days }} days.</p>
-        {% else %}
-        <ul class="bg-white border border-gray-200 divide-y divide-gray-200 rounded-lg shadow-sm dark:bg-gray-800 dark:border-gray-700 dark:divide-gray-700">
-            {% for row in section.rows %}
+        <h2 class="mb-2 text-lg font-semibold text-gray-900 dark:text-white">Card transactions</h2>
+
+        <form id="txn-filters" method="get" role="search" class="mb-3 space-y-2">
+            <div class="relative">
+                <div class="absolute inset-y-0 start-0 flex items-center ps-3 pointer-events-none">
+                    <svg class="w-4 h-4 text-gray-500 dark:text-gray-400" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 20 20">
+                        <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m19 19-4-4m0-7A7 7 0 1 1 1 8a7 7 0 0 1 14 0Z"/>
+                    </svg>
+                </div>
+                <input name="q" type="search" value="{{ filters.q }}" placeholder="Search by merchant or amount" autocomplete="off" aria-label="Search transactions"
+                       class="{{ field }} ps-10" />
+            </div>
+            <div class="grid grid-cols-2 gap-2 {{ 'sm:grid-cols-4' if show_account_filter else 'sm:grid-cols-3' }}">
+                <select name="show" aria-label="Show" class="{{ field }}">
+                    {% for value, label in show_options.items() %}
+                    <option value="{{ value }}" {% if value == filters.show %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+                {% if show_account_filter %}
+                <select name="account" aria-label="Account" class="{{ field }}">
+                    <option value="">All accounts</option>
+                    {% for option in account_options %}
+                    {% if option.cards %}
+                    <optgroup label="{{ option.label }}">
+                        <option value="{{ option.value }}" {% if option.value == filters.account %}selected{% endif %}>All {{ option.label }} cards</option>
+                        {% for card in option.cards %}
+                        <option value="{{ card.value }}" {% if card.value == filters.account %}selected{% endif %}>{{ card.label }}</option>
+                        {% endfor %}
+                    </optgroup>
+                    {% else %}
+                    <option value="{{ option.value }}" {% if option.value == filters.account %}selected{% endif %}>{{ option.label }}</option>
+                    {% endif %}
+                    {% endfor %}
+                </select>
+                {% endif %}
+                <select name="days" aria-label="Period" onchange="this.form.submit()" class="{{ field }}">
+                    {% for value, label in periods.items() %}
+                    <option value="{{ value }}" {% if value == filters.days %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+                <select name="sort" aria-label="Sort" class="{{ field }} {{ '' if show_account_filter else 'col-span-2 sm:col-span-1' }}">
+                    {% for value, label in sorts.items() %}
+                    <option value="{{ value }}" {% if value == filters.sort %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <noscript><button type="submit" class="text-sm underline">Apply</button></noscript>
+        </form>
+
+        {% for error in errors %}
+        <p class="flex items-center gap-2 mb-3 p-3 text-sm text-orange-800 border border-orange-200 rounded-lg bg-orange-50 dark:bg-gray-800 dark:text-orange-300 dark:border-orange-800">
+            <img class="h-5 shrink-0" src="{{ url_for('static', filename='img/') }}{{ error.icon }}" alt="" />
+            <span class="flex-1 min-w-0"><span class="font-medium">{{ error.type }}:</span> {{ error.message }}</span>
+        </p>
+        {% endfor %}
+
+        {% if rows %}
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2 min-h-6">
+            <span id="txn-count" class="text-sm text-gray-500 dark:text-gray-400" aria-live="polite">{{ rows|length }} transaction{{ '' if rows|length == 1 else 's' }}</span>
+            <button id="txn-clear" type="button" class="hidden text-sm font-medium text-blue-700 hover:underline dark:text-blue-400">Clear filters</button>
+        </div>
+        <ul id="txn-list" data-page="{{ filters.page }}" data-page-size="{{ page_size }}"
+            class="overflow-hidden bg-white border border-gray-200 divide-y divide-gray-200 rounded-lg shadow-sm dark:bg-gray-800 dark:border-gray-700 dark:divide-gray-700">
+            {% for row in rows %}
             {% set txn = row.txn %}
-            <li class="flex items-center gap-3 p-3">
+            <li class="txn-row flex items-center gap-3 p-3"
+                data-ts="{{ txn.timestamp or 0 }}" data-amount="{{ txn.amount }}" data-index="{{ loop.index0 }}"
+                data-kind="{{ 'charge' if txn.is_charge else 'credit' }}" data-pending="{{ 1 if txn.pending else 0 }}"
+                data-excluded="{{ 1 if row.excluded else 0 }}" data-account="{{ row.account_type }}" data-card="{{ row.card_key }}"
+                data-search="{{ row.search }}">
+                {% if row.icon %}<img class="w-8 h-5 object-contain shrink-0" src="{{ url_for('static', filename='img/') }}{{ row.icon }}" alt="{{ row.account_type }}" />{% endif %}
                 <div class="flex-1 min-w-0">
                     <p class="text-sm font-medium text-gray-900 truncate dark:text-white" title="{{ txn.description }}">{{ txn.description or 'Transaction' }}</p>
-                    <p class="text-xs text-gray-500 dark:text-gray-400">
-                        {{ txn.timestamp|short_date }}{% if txn.pending %} &middot; Pending{% endif %}{% if row.card_label %} &middot; {{ row.card_label }}{% endif %}
-                    </p>
+                    <p class="text-xs text-gray-500 dark:text-gray-400"><span class="txn-date">{{ txn.timestamp|short_date }}{% if row.meta %} &middot; {% endif %}</span>{{ row.meta }}</p>
                 </div>
-                <span class="text-sm font-medium text-gray-900 whitespace-nowrap dark:text-white">{{ amount(txn.amount) }}</span>
-                <div class="flex justify-end shrink-0 w-24">
+                {# On a phone the action sits under the amount, leaving the description room. #}
+                <div class="flex flex-col items-end gap-1.5 shrink-0 sm:flex-row sm:items-center sm:gap-3">
+                <span class="text-sm font-medium whitespace-nowrap {% if row.excluded %}text-gray-400 line-through dark:text-gray-500{% else %}text-gray-900 dark:text-white{% endif %}">{{ amount(txn.amount) }}</span>
+                {% if row.excluded or row.can_exclude or row.wait_to_settle %}
+                <div class="flex justify-end sm:w-24">
                     {% if row.excluded %}
                     <span class="px-2 py-0.5 text-xs rounded bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200">Excluded</span>
                     {% elif row.can_exclude %}
                     <form action="{{ url_for('transactions.exclude') }}" method="post">
-                        <input type="hidden" name="account_type" value="{{ section.type }}" />
+                        <input type="hidden" name="account_type" value="{{ row.account_type }}" />
                         <input type="hidden" name="card_id" value="{{ row.card_id }}" />
                         <input type="hidden" name="transaction_id" value="{{ txn.id }}" />
-                        <button type="submit" class="px-3 py-1.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 focus:ring-4 focus:outline-none focus:ring-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700 dark:focus:ring-gray-700">Exclude</button>
+                        <input type="hidden" name="back" value="{{ back }}" />
+                        <button type="submit" aria-label="Exclude {{ txn.amount|pounds }} at {{ txn.description or 'this merchant' }}"
+                                class="px-2.5 py-1 text-xs sm:px-3 sm:py-1.5 sm:text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 focus:ring-4 focus:outline-none focus:ring-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700 dark:focus:ring-gray-700">Exclude</button>
                     </form>
                     {% elif row.wait_to_settle %}
                     <span class="text-xs text-right text-gray-500 dark:text-gray-400">Exclude once settled</span>
                     {% endif %}
                 </div>
+                {% else %}
+                <div class="hidden sm:block sm:w-24"></div>
+                {% endif %}
+                </div>
             </li>
             {% endfor %}
         </ul>
+        <div id="txn-empty" class="hidden p-6 text-sm text-center text-gray-500 border border-gray-200 rounded-lg dark:text-gray-400 dark:border-gray-700">
+            No transactions match.
+            <button type="button" class="txn-clear font-medium text-blue-700 hover:underline dark:text-blue-400">Clear filters</button>
+        </div>
+        <nav id="txn-pager" aria-label="Transaction pages" class="items-center justify-between gap-2 mt-3" style="display: none">
+            <button type="button" data-step="-1" class="px-3 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 disabled:opacity-50 disabled:pointer-events-none dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700">&larr; Previous</button>
+            <span id="txn-pages" class="flex flex-wrap justify-center gap-1 text-sm text-gray-500 dark:text-gray-400"></span>
+            <button type="button" data-step="1" class="px-3 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 disabled:opacity-50 disabled:pointer-events-none dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700">Next &rarr;</button>
+        </nav>
+        {% elif not errors %}
+        <p class="p-6 text-sm text-center text-gray-500 border border-gray-200 rounded-lg dark:text-gray-400 dark:border-gray-700">No transactions in the last {{ days }} days.</p>
         {% endif %}
     </section>
-    {% endfor %}
+    {% endif %}
 
     {% if ended %}
     <section class="mb-8">
@@ -119,4 +202,175 @@
     </section>
     {% endif %}
 </div>
+
+<script>
+(function () {
+    var form = document.getElementById("txn-filters");
+    var list = document.getElementById("txn-list");
+    if (!form || !list) return;
+
+    var search = form.elements.q, show = form.elements.show, account = form.elements.account, sort = form.elements.sort;
+    var count = document.getElementById("txn-count");
+    var clear = document.getElementById("txn-clear");
+    var empty = document.getElementById("txn-empty");
+    var pager = document.getElementById("txn-pager");
+    var pages = document.getElementById("txn-pages");
+    var rows = Array.prototype.slice.call(list.querySelectorAll(".txn-row"));
+    var pageSize = parseInt(list.dataset.pageSize, 10);
+    var page = parseInt(list.dataset.page, 10) || 1;
+    var total = rows.length;
+    var DEFAULTS = { q: "", show: "all", account: "", sort: "newest", page: "1" };
+
+    function num(row, key) { return parseFloat(row.dataset[key]); }
+
+    function matches(row, query, kind, chosen) {
+        if (query && row.dataset.search.indexOf(query) === -1) return false;
+        if (chosen && row.dataset.card !== chosen && row.dataset.account !== chosen) return false;
+        switch (kind) {
+            case "charges": return row.dataset.kind === "charge";
+            case "credits": return row.dataset.kind === "credit";
+            case "pending": return row.dataset.pending === "1";
+            case "excluded": return row.dataset.excluded === "1";
+        }
+        return true;
+    }
+
+    var ORDER = {
+        newest: function (a, b) { return num(b, "ts") - num(a, "ts") || num(a, "index") - num(b, "index"); },
+        oldest: function (a, b) { return num(a, "ts") - num(b, "ts") || num(b, "index") - num(a, "index"); },
+        largest: function (a, b) { return Math.abs(num(b, "amount")) - Math.abs(num(a, "amount")) || num(a, "index") - num(b, "index"); }
+    };
+
+    // Day headings in the viewer's own timezone, written as dates are elsewhere ("Wed 9 Dec").
+    function dayLabel(ts) {
+        var d = new Date(ts * 1000), today = new Date();
+        var start = function (x) { return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(); };
+        var diff = Math.round((start(today) - start(d)) / 86400000);
+        if (diff === 0) return "Today";
+        if (diff === 1) return "Yesterday";
+        var opts = { weekday: "short", day: "numeric", month: "short" };
+        if (d.getFullYear() !== today.getFullYear()) opts.year = "numeric";
+        return d.toLocaleDateString("en-GB", opts);
+    }
+
+    function pageButton(label, target, current) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.textContent = label;
+        b.className = current
+            ? "min-w-9 px-2 py-1.5 rounded-lg font-semibold text-white bg-blue-700 dark:bg-blue-600"
+            : "min-w-9 px-2 py-1.5 rounded-lg text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-700";
+        if (current) b.setAttribute("aria-current", "page");
+        b.setAttribute("aria-label", "Page " + target);
+        b.addEventListener("click", function () { go(target); });
+        return b;
+    }
+
+    function renderPages(pageCount) {
+        pages.textContent = "";
+        if (window.matchMedia("(max-width: 639px)").matches) {
+            pages.textContent = "Page " + page + " of " + pageCount;
+            return;
+        }
+        var shown = [1, pageCount, page - 1, page, page + 1].filter(function (p, i, all) {
+            return p >= 1 && p <= pageCount && all.indexOf(p) === i;
+        }).sort(function (a, b) { return a - b; });
+        shown.forEach(function (p, i) {
+            if (i > 0 && p - shown[i - 1] > 1) {
+                var gap = document.createElement("span");
+                gap.className = "px-1 py-1.5";
+                gap.textContent = "…";
+                pages.appendChild(gap);
+            }
+            pages.appendChild(pageButton(String(p), p, p === page));
+        });
+    }
+
+    function saveState() {
+        var params = new URLSearchParams(window.location.search);
+        var state = { q: search.value.trim(), show: show.value, account: account ? account.value : "", sort: sort.value, page: String(page) };
+        Object.keys(state).forEach(function (key) {
+            if (state[key] === DEFAULTS[key]) params.delete(key); else params.set(key, state[key]);
+        });
+        var query = params.toString();
+        history.replaceState(null, "", window.location.pathname + (query ? "?" + query : ""));
+        // Excluding, including or extending reloads the page with the same list.
+        document.querySelectorAll('input[name="back"]').forEach(function (input) { input.value = query; });
+    }
+
+    function apply() {
+        var query = search.value.trim().toLowerCase();
+        var chosen = account ? account.value : "";
+        var filtering = query !== "" || show.value !== "all" || chosen !== "";
+        var matched = rows.filter(function (row) { return matches(row, query, show.value, chosen); });
+        matched.sort(ORDER[sort.value] || ORDER.newest);
+
+        var pageCount = Math.max(1, Math.ceil(matched.length / pageSize));
+        page = Math.min(Math.max(page, 1), pageCount);
+        var first = (page - 1) * pageSize;
+        var shown = matched.slice(first, first + pageSize);
+        var byDay = sort.value !== "largest";
+
+        Array.prototype.forEach.call(list.querySelectorAll(".txn-day"), function (h) { h.remove(); });
+        rows.forEach(function (row) { row.style.display = "none"; });
+        var lastDay = null;
+        shown.forEach(function (row) {
+            if (byDay) {
+                var day = dayLabel(num(row, "ts"));
+                if (day !== lastDay) {
+                    var heading = document.createElement("li");
+                    heading.className = "txn-day px-3 py-1.5 text-xs font-semibold text-gray-600 bg-gray-50 dark:text-gray-300 dark:bg-gray-900/60";
+                    heading.textContent = day;
+                    list.appendChild(heading);
+                    lastDay = day;
+                }
+            }
+            row.querySelector(".txn-date").style.display = byDay ? "none" : "";
+            row.style.display = "";
+            list.appendChild(row);
+        });
+
+        list.style.display = shown.length ? "" : "none";
+        empty.classList.toggle("hidden", shown.length > 0);
+        clear.classList.toggle("hidden", !filtering);
+        var range = matched.length > pageSize ? " · showing " + (first + 1) + "–" + (first + shown.length) : "";
+        count.textContent = (filtering
+            ? matched.length + " of " + total + " transaction" + (total === 1 ? "" : "s") + " match"
+            : total + " transaction" + (total === 1 ? "" : "s")) + range;
+
+        pager.style.display = pageCount > 1 ? "flex" : "none";
+        pager.querySelector('[data-step="-1"]').disabled = page <= 1;
+        pager.querySelector('[data-step="1"]').disabled = page >= pageCount;
+        if (pageCount > 1) renderPages(pageCount);
+        saveState();
+    }
+
+    function go(target) {
+        page = target;
+        apply();
+        if (list.getBoundingClientRect().top < 0) form.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function reset() {
+        search.value = "";
+        show.value = "all";
+        if (account) account.value = "";
+        page = 1;
+        apply();
+    }
+
+    var timer;
+    search.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(function () { page = 1; apply(); }, 150); });
+    [show, account, sort].forEach(function (el) { if (el) el.addEventListener("change", function () { page = 1; apply(); }); });
+    pager.querySelectorAll("[data-step]").forEach(function (b) {
+        b.addEventListener("click", function () { go(page + parseInt(b.dataset.step, 10)); });
+    });
+    clear.addEventListener("click", reset);
+    empty.querySelector(".txn-clear").addEventListener("click", reset);
+    // Enter in the search box filters in place; the period still reloads the page.
+    form.addEventListener("submit", function (e) { if (document.activeElement === search) e.preventDefault(); });
+    window.matchMedia("(max-width: 639px)").addEventListener("change", apply);
+    apply();
+})();
+</script>
 {% endblock %}

@@ -4,6 +4,7 @@ sync until it is refunded (see app.domain.exclusions)."""
 import datetime
 import logging
 from time import time
+from urllib.parse import parse_qsl
 
 from apscheduler.jobstores.base import JobLookupError
 from flask import Blueprint, flash, redirect, render_template, request, url_for
@@ -20,9 +21,28 @@ log = logging.getLogger("transactions")
 account_repository = SqlAlchemyAccountRepository(db)
 exclusion_repository = SqlAlchemyExclusionRepository(db)
 
-# How far back the page lists transactions, and how long ended exclusions are shown.
-LIST_DAYS = 30
+# How far back the page can list transactions, and how long ended exclusions are shown.
+PERIODS = {"7": "Last 7 days", "14": "Last 14 days", "30": "Last 30 days", "60": "Last 60 days"}
+DEFAULT_PERIOD = "30"
 RECENTLY_ENDED_DAYS = 14
+# A charge is looked up again this far back when it is excluded: the longest period
+# listed, with a margin for a page left open.
+LOOKUP_DAYS = max(int(days) for days in PERIODS) + 5
+
+# The list's filters. Searching, filtering and paging happen in the browser, so they
+# need no further TrueLayer requests; they are kept in the query string so that the
+# list looks the same after excluding a charge reloads the page.
+SHOW = {
+    "all": "All transactions",
+    "charges": "Charges",
+    "credits": "Payments & refunds",
+    "pending": "Pending",
+    "excluded": "Excluded",
+}
+SORTS = {"newest": "Newest first", "oldest": "Oldest first", "largest": "Largest first"}
+PAGE_SIZE = 25
+FILTER_PARAMS = ("days", "account", "q", "show", "sort", "page")
+MAX_PARAM_LENGTH = 100
 # Refunds remembered as having ended an exclusion (matches the sync's retention).
 CLAIMED_REFUND_DAYS = 90
 
@@ -43,6 +63,30 @@ def _card_label(card: dict) -> str:
     digits = card.get("partial_card_number")
     name = card.get("display_name") or "Card"
     return f"{name} ending {digits}" if digits else name
+
+
+def _filters(args) -> dict:
+    """The list's filters from the query string, with unknown values reset."""
+    filters = {key: (args.get(key) or "")[:MAX_PARAM_LENGTH] for key in FILTER_PARAMS}
+    if filters["days"] not in PERIODS:
+        filters["days"] = DEFAULT_PERIOD
+    if filters["show"] not in SHOW:
+        filters["show"] = "all"
+    if filters["sort"] not in SORTS:
+        filters["sort"] = "newest"
+    filters["page"] = int(filters["page"]) if filters["page"].isdecimal() and int(filters["page"]) > 0 else 1
+    return filters
+
+
+def _list_url(query: str) -> str:
+    """The Transactions page with the filters in `query`, the page's own query string
+    as the browser last had it, so the list is unchanged after an exclusion."""
+    params = {key: value[:MAX_PARAM_LENGTH] for key, value in parse_qsl(query[:1000]) if key in FILTER_PARAMS and value}
+    return url_for("transactions.index", **params)
+
+
+def _back():
+    return redirect(_list_url(request.form.get("back", "")))
 
 
 def _recent_transactions(account, card: dict, now: int, days: int) -> list:
@@ -67,42 +111,30 @@ def _account(account_type: str):
 @transactions_bp.route("/", methods=["GET"])
 def index():
     now = int(time())
+    filters = _filters(request.args)
+    days = int(filters["days"])
     accounts = account_repository.get_credit_accounts()
     icons = {a.type: a.auth_provider.icon_name for a in accounts}
+    several_accounts = len(accounts) > 1
     active = exclusion_repository.active()
 
-    sections = []
+    rows, errors, account_options = [], [], []
     for account in accounts:
         account.exclusions = [e for e in active if e.account_type == account.type]
-        section = {"type": account.type, "icon": account.auth_provider.icon_name, "rows": [], "error": None}
-        sections.append(section)
+        option = {"value": account.type, "label": account.type, "cards": []}
+        account_options.append(option)
         if not _token_usable(account):
-            section["error"] = TOKEN_EXPIRED
+            errors.append({"type": account.type, "icon": icons[account.type], "message": TOKEN_EXPIRED})
             continue
         try:
-            cards = account.get_cards()
-            card_ids = [card["account_id"] for card in cards]
-            for card in cards:
-                transactions = _recent_transactions(account, card, now, LIST_DAYS)
-                matched = excl.match_exclusions(account.exclusions_for_card(card["account_id"], card_ids), transactions)
-                excluded_ids = {id(txn) for txn in matched.values()}
-                counts_pending = account.counts_pending_charges(card)
-                for txn in transactions:
-                    excluded = id(txn) in excluded_ids
-                    section["rows"].append({
-                        "txn": txn,
-                        "card_id": card["account_id"],
-                        "card_label": _card_label(card) if len(cards) > 1 else None,
-                        "excluded": excluded,
-                        "can_exclude": txn.is_charge and not excluded and bool(txn.id) and (counts_pending or not txn.pending),
-                        "wait_to_settle": txn.is_charge and not excluded and txn.pending and not counts_pending,
-                    })
+            account_rows = _account_rows(account, now, days, option, several_accounts)
         except RequestException as e:
             log.warning(f"Could not list transactions for {account.type}: {e}")
-            section["error"] = UNAVAILABLE
-            section["rows"] = []
+            errors.append({"type": account.type, "icon": icons[account.type], "message": UNAVAILABLE})
+            option["cards"] = []
             continue
-        section["rows"].sort(key=lambda row: (row["txn"].timestamp, row["txn"].pending), reverse=True)
+        rows += account_rows
+    rows.sort(key=lambda row: (row["txn"].timestamp, row["txn"].pending), reverse=True)
 
     excluded = [
         {"item": e, "icon": icons.get(e.account_type), "can_extend": excl.extended_expiry(e, now) > e.expires_at}
@@ -114,18 +146,70 @@ def index():
     ]
     return render_template(
         "transactions/index.html",
-        sections=sections,
+        has_accounts=bool(accounts),
+        rows=rows,
+        errors=errors,
+        account_options=account_options,
+        show_account_filter=several_accounts or any(option["cards"] for option in account_options),
+        several_accounts=several_accounts,
         excluded=excluded,
+        excluded_total=sum(e.amount for e in active if e.state != excl.MISSING),
         ended=ended,
+        filters=filters,
+        back=request.query_string.decode(errors="ignore"),
+        periods=PERIODS,
+        show_options=SHOW,
+        sorts=SORTS,
+        page_size=PAGE_SIZE,
         exclusion_days=excl.EXCLUSION_DAYS,
-        list_days=LIST_DAYS,
+        days=days,
         now=now,
     )
 
 
+def _account_rows(account, now: int, days: int, option: dict, several_accounts: bool) -> list:
+    """The rows of one connection's transactions, adding its cards to its filter option
+    when it has more than one."""
+    rows = []
+    cards = account.get_cards()
+    card_ids = [card["account_id"] for card in cards]
+    for card in cards:
+        card_id = card["account_id"]
+        card_label = _card_label(card) if len(cards) > 1 else None
+        card_key = f"{account.type}|{card_id}"
+        if card_label:
+            option["cards"].append({"value": card_key, "label": card_label})
+        transactions = _recent_transactions(account, card, now, days)
+        matched = excl.match_exclusions(account.exclusions_for_card(card_id, card_ids), transactions)
+        excluded_ids = {id(txn) for txn in matched.values()}
+        counts_pending = account.counts_pending_charges(card)
+        for txn in transactions:
+            excluded = id(txn) in excluded_ids
+            meta = [part for part in (
+                "Pending" if txn.pending else None,
+                account.type if several_accounts else None,
+                card_label,
+            ) if part]
+            rows.append({
+                "txn": txn,
+                "account_type": account.type,
+                "icon": account.auth_provider.icon_name if several_accounts else None,
+                "card_id": card_id,
+                "card_key": card_key,
+                "meta": " · ".join(meta),
+                "search": " ".join(filter(None, (
+                    txn.description, txn.merchant_name, account.type, card_label, f"{abs(txn.amount) / 100:.2f}",
+                ))).lower(),
+                "excluded": excluded,
+                "can_exclude": txn.is_charge and not excluded and bool(txn.id) and (counts_pending or not txn.pending),
+                "wait_to_settle": txn.is_charge and not excluded and txn.pending and not counts_pending,
+            })
+    return rows
+
+
 @transactions_bp.route("/exclude", methods=["POST"])
 def exclude():
-    back = redirect(url_for("transactions.index"))
+    back = _back()
     account_type = request.form.get("account_type", "")
     card_id = request.form.get("card_id", "")
     transaction_id = request.form.get("transaction_id", "")
@@ -142,7 +226,7 @@ def exclude():
     try:
         cards = account.get_cards()
         card = next((c for c in cards if c["account_id"] == card_id), None)
-        transactions = _recent_transactions(account, card, now, LIST_DAYS + 5) if card else []
+        transactions = _recent_transactions(account, card, now, LOOKUP_DAYS) if card else []
     except RequestException as e:
         log.warning(f"Could not look up a transaction to exclude for {account.type}: {e}")
         flash(UNAVAILABLE, "error")
@@ -208,7 +292,7 @@ def exclude():
             "charge, select Include again."
         )
     flash(message)
-    return back
+    return _back()
 
 
 def _exclusion_from_form():
@@ -232,7 +316,7 @@ def include():
             f"£{exclusion.amount / 100:,.2f} at {excl.describe(exclusion)} is counted again; the pot will be "
             "topped up to cover it at the next sync."
         )
-    return redirect(url_for("transactions.index"))
+    return _back()
 
 
 @transactions_bp.route("/extend", methods=["POST"])
@@ -246,7 +330,7 @@ def extend():
             exclusion_repository.set_expiry(exclusion.id, expires_at)
             ends = datetime.datetime.fromtimestamp(expires_at, tz=datetime.UTC)
             flash(f"{excl.describe(exclusion)} now stays excluded until {ends.day} {ends:%b}.")
-    return redirect(url_for("transactions.index"))
+    return _back()
 
 
 @transactions_bp.app_template_filter("short_date")

@@ -4,7 +4,7 @@ import datetime
 import html
 import re
 from time import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -43,10 +43,15 @@ def _mock_card(requests_mock, *, pending=(), settled=(), provider="AMEX", cards=
     return requests_mock.get(SETTLED, json={"results": list(settled)})
 
 
-def _page(test_client):
-    response = test_client.get("/transactions/")
+def _page(test_client, query=""):
+    response = test_client.get(f"/transactions/{query}")
     assert response.status_code == 200
     return re.sub(r"\s+", " ", html.unescape(response.data.decode()))
+
+
+def _text(page):
+    """The page's visible words, without its markup."""
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", page))
 
 
 def _flashes(test_client):
@@ -181,14 +186,143 @@ def test_page_with_no_recent_transactions(test_client, seed_data, requests_mock)
     assert "No transactions in the last 30 days." in _page(test_client)
 
 
+def _from_dates(requests_mock):
+    """The `from` dates of the settled transaction requests made."""
+    return [parse_qs(urlparse(r.url).query)["from"][0] for r in requests_mock.request_history if SETTLED.match(r.url)]
+
+
+def _days_ago(days):
+    return datetime.datetime.fromtimestamp(time() - days * DAY, tz=datetime.UTC).strftime("%Y-%m-%d")
+
+
+def _add_barclaycard():
+    barclaycard = TrueLayerAccount(AuthProviderType.BARCLAYCARD.value, "bc_token", "bc_refresh", time() + 10000, "pot_id")
+    SqlAlchemyAccountRepository(db).save(barclaycard)
+
+
+def test_connections_share_one_list_newest_first(test_client, seed_data, requests_mock):
+    _add_barclaycard()
+    now = int(time())
+    amex = {"Authorization": "Bearer access_token"}
+    barclaycard = {"Authorization": "Bearer bc_token"}
+    requests_mock.get(f"{TRUELAYER}/cards", request_headers=amex,
+                      json={"results": [{"account_id": "amex-card", "provider": {"display_name": "AMEX"}}]})
+    requests_mock.get(f"{TRUELAYER}/cards", request_headers=barclaycard, json={"results": [
+        {"account_id": "bc1", "display_name": "Platinum", "partial_card_number": "1006", "provider": {"display_name": "BARCLAYCARD"}},
+        {"account_id": "bc2", "display_name": "Rewards", "partial_card_number": "2002", "provider": {"display_name": "BARCLAYCARD"}},
+    ]})
+    requests_mock.get(re.compile(r".*/transactions/pending"), json={"results": []})
+    requests_mock.get(f"{TRUELAYER}/cards/amex-card/transactions", json={"results": [_raw("a1", 120, now - DAY, "AMEX SHOP")]})
+    requests_mock.get(f"{TRUELAYER}/cards/bc1/transactions", json={"results": [_raw("b1", 80, now - 3600, "BARCLAY SHOP")]})
+    requests_mock.get(f"{TRUELAYER}/cards/bc2/transactions", json={"results": [_raw("b2", 10, now - 2 * DAY, "OTHER SHOP")]})
+
+    page = _page(test_client)
+
+    assert page.count('class="txn-row ') == 3
+    assert page.index("BARCLAY SHOP") < page.index("AMEX SHOP") < page.index("OTHER SHOP")
+    assert "Pending · Barclaycard" not in page and "Barclaycard · Platinum ending 1006" in page
+    # One account picker covering both connections and Barclaycard's cards.
+    assert '<option value="">All accounts</option>' in page
+    assert '<option value="American Express" >American Express</option>' in page
+    assert '<optgroup label="Barclaycard">' in page and ">All Barclaycard cards</option>" in page
+    assert '<option value="Barclaycard|bc1" >Platinum ending 1006</option>' in page
+    assert 'data-account="Barclaycard" data-card="Barclaycard|bc1"' in page
+    # Each row says which connection to exclude it from.
+    assert 'name="account_type" value="Barclaycard"' in page and 'name="account_type" value="American Express"' in page
+
+
+def test_one_connection_failing_leaves_the_others_listed(test_client, seed_data, requests_mock):
+    _add_barclaycard()
+    requests_mock.get(f"{TRUELAYER}/cards", request_headers={"Authorization": "Bearer bc_token"}, status_code=500)
+    requests_mock.get(f"{TRUELAYER}/cards", request_headers={"Authorization": "Bearer access_token"},
+                      json={"results": [{"account_id": "card", "provider": {"display_name": "AMEX"}}]})
+    requests_mock.get(re.compile(r".*/transactions/pending"), json={"results": []})
+    requests_mock.get(SETTLED, json={"results": [_raw("s1", 300, time())]})
+
+    page = _page(test_client)
+
+    assert "Barclaycard: Couldn't load transactions from TrueLayer right now" in _text(page)
+    assert "ASOS.COM LTD" in page
+    # Two connections can be told apart, even while one of them can't be listed.
+    assert '<option value="Barclaycard" >Barclaycard</option>' in page
+
+
+def test_single_card_has_no_account_picker(test_client, seed_data, requests_mock):
+    _mock_card(requests_mock, settled=[_raw("s1", 300, time())])
+    page = _page(test_client)
+    assert 'name="account"' not in page and "All accounts" not in page
+    assert 'name="q"' in page and 'name="show"' in page and 'name="sort"' in page and 'name="days"' in page
+
+
+def test_rows_carry_what_the_browser_filters_on(test_client, seed_data, requests_mock):
+    now = int(time())
+    _mock_card(requests_mock, pending=[_raw("p1", 45.5, now)],
+               settled=[{**_raw("s1", 300, now - DAY, "ASOS.COM LTD"), "merchant_name": "Asos"}, _raw("r1", -20, now - DAY, "REFUND")])
+    _exclude("s1")
+
+    page = _page(test_client)
+
+    assert re.search(r'data-amount="30000"[^>]*data-kind="charge" data-pending="0" data-excluded="1"', page)
+    assert re.search(r'data-amount="4550"[^>]*data-kind="charge" data-pending="1" data-excluded="0"', page)
+    assert re.search(r'data-amount="-2000"[^>]*data-kind="credit"', page)
+    assert 'data-search="asos.com ltd asos american express 300.00"' in page
+    assert 'data-page-size="25"' in page and "3 transactions" in page
+
+
+def test_filters_in_the_query_string_are_filled_in(test_client, seed_data, requests_mock):
+    _mock_card(requests_mock, settled=[_raw("s1", 300, time())])
+
+    page = _page(test_client, "?q=asos&show=charges&sort=largest&page=3&days=7")
+
+    assert 'name="q" type="search" value="asos"' in page
+    assert '<option value="charges" selected>' in page
+    assert '<option value="largest" selected>' in page
+    assert '<option value="7" selected>' in page
+    assert 'data-page="3"' in page
+    # Excluding reloads the page with the same list.
+    assert 'name="back" value="q=asos&show=charges&sort=largest&page=3&days=7"' in page
+    assert _from_dates(requests_mock) == [_days_ago(7)]
+
+
+@pytest.mark.parametrize("page_number", ["-2", "0", "two", "²", ""])
+def test_unknown_filters_fall_back_to_the_defaults(test_client, seed_data, requests_mock, page_number):
+    _mock_card(requests_mock, settled=[_raw("s1", 300, time())])
+
+    page = _page(test_client, f"?show=nope&sort=nope&page={page_number}&days=365")
+
+    assert '<option value="all" selected>' in page
+    assert '<option value="newest" selected>' in page
+    assert '<option value="30" selected>' in page
+    assert 'data-page="1"' in page
+    assert _from_dates(requests_mock) == [_days_ago(30)]
+
+
+def test_longest_period_reaches_back_sixty_days(test_client, seed_data, requests_mock):
+    _mock_card(requests_mock)
+    page = _page(test_client, "?days=60")
+    assert _from_dates(requests_mock) == [_days_ago(60)]
+    assert "No transactions in the last 60 days." in page
+
+
+def test_excluded_heading_totals_what_is_left_out(test_client, seed_data, requests_mock):
+    _mock_card(requests_mock)
+    _exclude("a", amount=30000)
+    _exclude("b", amount=4550)
+    _exclude("c", amount=999, state=excl.MISSING)  # not on the card, so nothing is taken off
+    assert "Excluded 3 charges · £345.50 not covered by the pot" in _text(_page(test_client))
+
+
 # --- excluding ------------------------------------------------------------------------
 
 
-def _post_exclude(test_client, transaction_id="s1", account_type=AMEX, card_id="card"):
-    return test_client.post("/transactions/exclude", data={
+def _post_exclude(test_client, transaction_id="s1", account_type=AMEX, card_id="card", back=None):
+    data = {
         "account_type": account_type, "card_id": card_id, "transaction_id": transaction_id,
         "amount": "1",  # ignored: the amount comes from TrueLayer
-    })
+    }
+    if back is not None:
+        data["back"] = back
+    return test_client.post("/transactions/exclude", data=data)
 
 
 def test_exclude_saves_the_charge_as_truelayer_reports_it(test_client, seed_data, requests_mock, sync_requests):
@@ -207,6 +341,40 @@ def test_exclude_saves_the_charge_as_truelayer_reports_it(test_client, seed_data
     assert sync_requests.modify_job.called
     (message,) = _flashes(test_client)
     assert message.startswith("Excluded £300.00 at ASOS")
+
+
+def test_exclude_looks_back_over_the_longest_period(test_client, seed_data, requests_mock, sync_requests):
+    _mock_card(requests_mock, settled=[_raw("s1", 300, time() - 58 * DAY)])
+    _post_exclude(test_client)
+    assert _from_dates(requests_mock) == [_days_ago(65)]
+    assert len(_repo().active()) == 1
+
+
+@pytest.mark.parametrize("back, expected", [
+    ("q=asos&page=2&days=7&sort=largest", {"q": ["asos"], "page": ["2"], "days": ["7"], "sort": ["largest"]}),
+    ("account=Barclaycard%7Cbc1&show=excluded", {"account": ["Barclaycard|bc1"], "show": ["excluded"]}),
+    ("next=https://example.com&q=", {}),  # only the list's own filters are kept
+    ("https://example.com/", {}),
+    ("", {}),
+])
+def test_exclude_returns_to_the_same_list(test_client, seed_data, requests_mock, sync_requests, back, expected):
+    _mock_card(requests_mock, settled=[_raw("s1", 300, time())])
+    response = _post_exclude(test_client, back=back)
+    location = urlparse(response.location)
+    assert (location.netloc, location.path) == ("", "/transactions/")
+    assert parse_qs(location.query) == expected
+
+
+def test_refused_exclusion_returns_to_the_same_list(test_client, seed_data):
+    response = _post_exclude(test_client, account_type="Nope", back="q=shoes")
+    assert response.location == "/transactions/?q=shoes"
+
+
+@pytest.mark.parametrize("route", ["include", "extend"])
+def test_include_and_extend_return_to_the_same_list(test_client, seed_data, sync_requests, route):
+    exclusion = _exclude()
+    response = test_client.post(f"/transactions/{route}", data={"exclusion_id": exclusion.id, "back": "page=2&show=excluded"})
+    assert parse_qs(urlparse(response.location).query) == {"page": ["2"], "show": ["excluded"]}
 
 
 def test_exclude_a_pending_amex_charge(test_client, seed_data, requests_mock, sync_requests):
