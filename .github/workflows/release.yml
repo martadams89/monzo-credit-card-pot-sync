@@ -3,7 +3,18 @@ name: Build and Dockerize
 on:
   release:
     types: [ published ]
+  # Called by release-please.yml when it creates a release.
+  workflow_call:
+    inputs:
+      version:
+        description: "Version to tag the image with, e.g. 1.0.0"
+        required: true
+        type: string
   workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
 
 jobs:
     build:
@@ -51,7 +62,10 @@ jobs:
 
         - name: Extract release version
           id: extract_version
-          run: echo "VERSION=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+          # The version passed in by release-please.yml, otherwise the release tag.
+          run: echo "VERSION=${INPUT_VERSION:-${GITHUB_REF_NAME#v}}" >> $GITHUB_OUTPUT
+          env:
+            INPUT_VERSION: ${{ inputs.version }}
 
         - name: Log in to GHCR
           uses: docker/login-action@v4.8.0
@@ -72,3 +86,4 @@ jobs:
             context: .
             platforms: linux/amd64,linux/arm64
             tags: ghcr.io/${{ env.reponame }}:${{ steps.extract_version.outputs.VERSION }}
+            push: true

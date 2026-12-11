@@ -132,6 +132,12 @@ Releases are also published as container images on GitHub Container Registry.
    docker compose up -d
    ```
 
+To stay on a particular release instead of `latest`, use its version as the tag, for example `ghcr.io/martadams89/monzo-credit-card-pot-sync:1.0.0`. The [releases page](https://github.com/martadams89/monzo-credit-card-pot-sync/releases) lists what changed in each.
+
+### Releases
+
+Releases are made with [release-please](https://github.com/googleapis/release-please). It keeps a release pull request open with the next version number and changelog, worked out from the [Conventional Commits](https://www.conventionalcommits.org/) merged to `main` since the last release (`fix:` bumps the patch version, `feat:` the minor version). Merging that pull request tags the release, creates the GitHub release and publishes the Docker image tagged with the version.
+
 ### Using a Reverse Proxy
 
 If you are using a reverse proxy, set the environment variable `POT_SYNC_LOCAL_URL` in your Docker Compose file or Docker run command to the external URL of your application. For example:

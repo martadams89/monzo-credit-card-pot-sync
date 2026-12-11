@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "7eba436824d50bcad8709e375f56959a10d9d041",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "package-name": "monzo-credit-card-pot-sync",
+      "release-as": "1.0.0",
+      "include-component-in-tag": false,
+      "changelog-path": "CHANGELOG.md"
+    }
+  }
+}
