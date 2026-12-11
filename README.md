@@ -24,7 +24,7 @@ This project provides a robust system to keep your Monzo pot in sync with your c
     - If override spending is enabled while a cooldown is active and the card balance increases, the additional difference is deposited immediately.
     - The original shortfall remains under cooldown and will be addressed upon expiration.
 - **Dashboard:** The home page shows each card's balance, its pot, whether the pot is in sync (or short/over and by how much), any cooldown and when it ends, and when the last sync ran. Until everything is connected it shows a setup checklist instead. **Sync now** runs a sync straight away.
-- **Exclude Transactions:** The **Transactions** page lists your cards' recent transactions in one list, with search (by merchant or amount), filters for charges, refunds, pending and excluded transactions, an account picker, a period of 7 to 60 days and pages of 25. **Exclude** a charge you expect to get back, such as an order you're likely to return, and the pot isn't topped up for it (or, if it already was, the money goes back to your current account). It's counted again when the refund arrives, after 30 days, or when you press **Include again**. See [Excluding transactions](#excluding-transactions).
+- **Exclude Transactions:** The **Transactions** page lists your cards' recent transactions in one list, with search (by merchant or amount), filters for charges, refunds, pending and excluded transactions, an account picker, a period of 7 to 60 days and pages of 25. **Exclude** a charge you expect to get back, such as an order you're likely to return, and the pot isn't topped up for it (or, if it already was, the money goes back to your current account). Exclude all of it or just part, for example have the pot cover £32.99 of a £59.99 order. Works on every card, pending charges included. It's counted again when the refund arrives, after 30 days, or when you press **Include again**. See [Excluding transactions](#excluding-transactions).
 - **Per-card Cooldown:** Each card can have its own cooldown on the Accounts page (for example 72 hours for a direct debit that takes a day or more to clear), falling back to **Deposit Cooldown** in Settings.
 - **Reconnect Reminders:** Open banking consent lasts at most 90 days. Pot Sync reads each card's expiry from TrueLayer, shows it on the Accounts page and dashboard, and sends a Monzo notification (at most once a day) in the week before it runs out. **Reconnect** re-authorises the existing connection, keeping its pot and settings.
     - Monzo also asks you to approve Pot Sync again every 90 days, but doesn't say when, so the 90 days are counted from when you last connected Monzo. Monzo gets the same reminder and a **Reconnect** button.
@@ -44,7 +44,7 @@ A card that is in credit (overpaid, or with pending refunds larger than what is 
 
 ## Excluding transactions
 
-Open **Transactions**, find the charge (search for the shop or the amount, or pick the card) and press **Exclude**. The list stays as you left it afterwards: same search, filters and page. From the next sync, which starts straight away, the card's balance is worked out without it, so no money moves into the pot for it. If the pot had already been topped up for it, that amount goes back to your current account. The home page shows how much of each card's balance is left out.
+Open **Transactions**, find the charge (search for the shop or the amount, or pick the card) and press **Exclude**. Choose **All of it**, or **Part of it** and enter how much the pot should still cover: for a £59.99 order you'll keep £32.99 of, enter 32.99 and the other £27.00 is excluded. **Change amount** on an excluded charge changes that later. The list stays as you left it afterwards: same search, filters and page. From the next sync, which starts straight away, the card's balance is worked out without it, so no money moves into the pot for it. If the pot had already been topped up for it, that amount goes back to your current account. The home page shows how much of each card's balance is left out.
 
 An exclusion ends, and the charge is counted again, when:
 
@@ -58,7 +58,7 @@ A few details:
 
 - A charge often gets a new transaction ID once it moves from pending to settled. Pot Sync follows it across by amount, merchant and date, so the exclusion carries on.
 - An excluded charge only comes off the balance while it's actually counted in it. If a pending charge disappears (for example a cancelled order), nothing is taken off for it, so the pot is never left short.
-- Pending charges can be excluded on American Express, Lloyds and Halifax, whose balances here include pending charges. On other cards, a charge can be excluded once it has settled.
+- Pending charges can be excluded on every card. American Express, Lloyds and Halifax balances here include pending charges, so it comes off straight away. Other cards, such as Barclaycard, only count a charge once it settles, so the exclusion is saved now and takes it off from then; the Excluded list shows it as "Pending, taken off once it settles".
 - Only charges from the last 30 days are listed. The page uses each card's current connection and never refreshes it itself. If a connection has just expired, its transactions show again after the next sync.
 
 ## Security
@@ -69,6 +69,7 @@ To turn it on, open **Settings > Security**, set a password, then press **Turn o
 
 - **Two-factor authentication:** scan the QR code with an authenticator app and confirm a code. Signing in with the password then also asks for a code.
 - **Passkeys:** add one or more passkeys. A passkey signs in on its own (it already checks your face, fingerprint or device PIN). Passkeys are tied to the host in `POT_SYNC_LOCAL_URL` and need https (or `localhost`), so set that variable to the address you open Pot Sync on.
+- **Confirm it's you for Transactions** (on by default): sign in lasts 30 days, but excluding a charge moves money, so the **Transactions** page asks for your password (and authenticator code, if 2FA is on) or a passkey when it hasn't been used for 15 minutes. **Lock now** on that page locks it straight away. Turning this off asks for the current password.
 
 Five wrong passwords or codes pause sign in from that address for 15 minutes (behind a reverse proxy, set `POT_SYNC_TRUSTED_PROXIES` so this applies per visitor rather than to the proxy). Adding or removing a passkey, changing the password, turning off 2FA or turning off sign in all ask for the current password. Changing the password or turning sign in off signs out every other session.
 

@@ -7,9 +7,10 @@ from time import time
 from urllib.parse import parse_qsl
 
 from apscheduler.jobstores.base import JobLookupError
-from flask import Blueprint, flash, redirect, render_template, request, url_for
+from flask import Blueprint, flash, redirect, render_template, request, session, url_for
 from requests import RequestException
 
+from app import security
 from app.domain import exclusions as excl
 from app.extensions import db, scheduler
 from app.models.account_repository import SqlAlchemyAccountRepository
@@ -53,6 +54,23 @@ TOKEN_EXPIRED = (
     "Transactions will show once the next sync has refreshed this connection. "
     "Press Sync now on the home page, then try again."
 )
+
+
+@transactions_bp.before_request
+def _confirm_it_is_you():
+    """With sign in on, the page and its changes need you to have confirmed it's you
+    recently (see app.security), and stay unlocked while they're being used."""
+    if request.endpoint == "transactions.lock" or not security.confirmation_required():
+        return None
+    if security.recently_confirmed():
+        security.keep_confirmed()
+        return None
+    if request.method == "GET":
+        session["next"] = request.full_path if request.query_string else request.path
+    else:
+        session["next"] = _list_url(request.form.get("back", ""))
+        flash("Confirm it's you, then make the change again.", "error")
+    return redirect(url_for("login.confirm"))
 
 
 def _token_usable(account) -> bool:
@@ -119,6 +137,9 @@ def index():
     active = exclusion_repository.active()
 
     rows, errors, account_options = [], [], []
+    # Exclusions whose charge is pending on a card that doesn't count pending
+    # charges: they start taking it off once it settles.
+    waiting: set = set()
     for account in accounts:
         account.exclusions = [e for e in active if e.account_type == account.type]
         option = {"value": account.type, "label": account.type, "cards": []}
@@ -127,7 +148,7 @@ def index():
             errors.append({"type": account.type, "icon": icons[account.type], "message": TOKEN_EXPIRED})
             continue
         try:
-            account_rows = _account_rows(account, now, days, option, several_accounts)
+            account_rows = _account_rows(account, now, days, option, several_accounts, waiting)
         except RequestException as e:
             log.warning(f"Could not list transactions for {account.type}: {e}")
             errors.append({"type": account.type, "icon": icons[account.type], "message": UNAVAILABLE})
@@ -137,7 +158,12 @@ def index():
     rows.sort(key=lambda row: (row["txn"].timestamp, row["txn"].pending), reverse=True)
 
     excluded = [
-        {"item": e, "icon": icons.get(e.account_type), "can_extend": excl.extended_expiry(e, now) > e.expires_at}
+        {
+            "item": e,
+            "icon": icons.get(e.account_type),
+            "can_extend": excl.extended_expiry(e, now) > e.expires_at,
+            "waiting": e.id in waiting,
+        }
         for e in active
     ]
     ended = [
@@ -153,7 +179,7 @@ def index():
         show_account_filter=several_accounts or any(option["cards"] for option in account_options),
         several_accounts=several_accounts,
         excluded=excluded,
-        excluded_total=sum(e.amount for e in active if e.state != excl.MISSING),
+        excluded_total=sum(e.excluded_pence for e in active if e.state != excl.MISSING and e.id not in waiting),
         ended=ended,
         filters=filters,
         back=request.query_string.decode(errors="ignore"),
@@ -164,12 +190,15 @@ def index():
         exclusion_days=excl.EXCLUSION_DAYS,
         days=days,
         now=now,
+        locks=security.confirmation_required(),
+        lock_minutes=security.CONFIRM_SECONDS // 60,
     )
 
 
-def _account_rows(account, now: int, days: int, option: dict, several_accounts: bool) -> list:
+def _account_rows(account, now: int, days: int, option: dict, several_accounts: bool, waiting: set) -> list:
     """The rows of one connection's transactions, adding its cards to its filter option
-    when it has more than one."""
+    when it has more than one, and to `waiting` the exclusions that start once their
+    charge settles."""
     rows = []
     cards = account.get_cards()
     card_ids = [card["account_id"] for card in cards]
@@ -180,11 +209,14 @@ def _account_rows(account, now: int, days: int, option: dict, several_accounts: 
         if card_label:
             option["cards"].append({"value": card_key, "label": card_label})
         transactions = _recent_transactions(account, card, now, days)
-        matched = excl.match_exclusions(account.exclusions_for_card(card_id, card_ids), transactions)
-        excluded_ids = {id(txn) for txn in matched.values()}
+        card_exclusions = account.exclusions_for_card(card_id, card_ids)
+        matched = excl.match_exclusions(card_exclusions, transactions)
+        by_transaction = {id(matched[e.id]): e for e in card_exclusions if e.id in matched}
         counts_pending = account.counts_pending_charges(card)
+        waiting.update(e.id for e in card_exclusions if matched.get(e.id) and matched[e.id].pending and not counts_pending)
         for txn in transactions:
-            excluded = id(txn) in excluded_ids
+            exclusion = by_transaction.get(id(txn))
+            excluded = exclusion is not None
             meta = [part for part in (
                 "Pending" if txn.pending else None,
                 account.type if several_accounts else None,
@@ -201,8 +233,10 @@ def _account_rows(account, now: int, days: int, option: dict, several_accounts: 
                     txn.description, txn.merchant_name, account.type, card_label, f"{abs(txn.amount) / 100:.2f}",
                 ))).lower(),
                 "excluded": excluded,
-                "can_exclude": txn.is_charge and not excluded and bool(txn.id) and (counts_pending or not txn.pending),
-                "wait_to_settle": txn.is_charge and not excluded and txn.pending and not counts_pending,
+                "exclusion": exclusion,
+                "can_exclude": txn.is_charge and not excluded and bool(txn.id),
+                # Excluding works the same, but only takes it off once it settles.
+                "starts_when_settled": txn.pending and not counts_pending,
             })
     return rows
 
@@ -238,8 +272,10 @@ def exclude():
     if not txn.is_charge:
         flash("Only charges can be excluded.", "error")
         return back
-    if txn.pending and not account.counts_pending_charges(card):
-        flash(f"{account.type} doesn't count a charge until it has settled, so exclude it once it has.", "error")
+    try:
+        partial = _partial_from_form(txn.amount)
+    except ValueError as e:
+        flash(str(e), "error")
         return back
 
     account.exclusions = exclusion_repository.active(account.type)
@@ -266,6 +302,7 @@ def exclude():
         created_at=now,
         expires_at=expires_at,
         state=excl.PENDING if txn.pending else excl.SETTLED,
+        partial_amount=partial,
     )
     # A refund from the merchant that is already on the card (perhaps for another
     # order) would otherwise end the exclusion on the next sync.
@@ -282,10 +319,16 @@ def exclude():
     _request_sync()
 
     ends = datetime.datetime.fromtimestamp(expires_at, tz=datetime.UTC)
-    message = (
-        f"Excluded £{txn.amount / 100:,.2f} at {excl.describe(txn)}: the pot won't cover it until a refund from the "
-        f"same merchant arrives or it ends on {ends.day} {ends:%b}."
-    )
+    if partial is None:
+        message = f"Excluded £{txn.amount / 100:,.2f} at {excl.describe(txn)}: the pot won't cover it"
+    else:
+        message = (
+            f"Excluded £{partial / 100:,.2f} of the £{txn.amount / 100:,.2f} at {excl.describe(txn)}: the pot covers "
+            f"the other £{(txn.amount - partial) / 100:,.2f}"
+        )
+    message += f" until a refund from the same merchant arrives or it ends on {ends.day} {ends:%b}."
+    if txn.pending and not account.counts_pending_charges(card):
+        message += f" {account.type} doesn't count a charge until it settles, so it's taken off from then."
     if earlier_refund is not None:
         message += (
             f" A £{-earlier_refund.amount / 100:,.2f} refund from them is already on the card; if it was for this "
@@ -293,6 +336,20 @@ def exclude():
         )
     flash(message)
     return _back()
+
+
+def _partial_from_form(charge: int, required: bool = False) -> int | None:
+    """The part of a charge to exclude, from the amount the pot should cover in the
+    form ("cover", in pounds). Leaving it out excludes the whole charge."""
+    text = request.form.get("cover", "").strip()
+    if not text and not required:
+        return None
+    covered = excl.parse_pounds(text)
+    if covered is None:
+        raise ValueError("Enter how much the pot should cover in pounds, such as 32.99.")
+    if covered >= charge:
+        raise ValueError(f"The pot can cover up to less than the whole £{charge / 100:,.2f}; to cover all of it, include it again.")
+    return excl.partial_amount(charge, covered)
 
 
 def _exclusion_from_form():
@@ -317,6 +374,38 @@ def include():
             "topped up to cover it at the next sync."
         )
     return _back()
+
+
+@transactions_bp.route("/amount", methods=["POST"])
+def amount():
+    """Change how much of an excluded charge the pot covers."""
+    exclusion = _exclusion_from_form()
+    if exclusion is None:
+        return _back()
+    try:
+        partial = _partial_from_form(exclusion.amount, required=True)
+    except ValueError as e:
+        flash(str(e), "error")
+        return _back()
+    exclusion_repository.set_partial_amount(exclusion.id, partial)
+    _request_sync()
+    charge = f"£{exclusion.amount / 100:,.2f}"
+    if partial is None:
+        flash(f"All of the {charge} at {excl.describe(exclusion)} is excluded now.")
+    else:
+        flash(
+            f"The pot now covers £{(exclusion.amount - partial) / 100:,.2f} of the {charge} at {excl.describe(exclusion)}; "
+            f"£{partial / 100:,.2f} stays excluded."
+        )
+    return _back()
+
+
+@transactions_bp.route("/lock", methods=["POST"])
+def lock():
+    security.forget_confirmation()
+    if security.confirmation_required():
+        flash("Transactions is locked. You'll be asked to confirm it's you next time.")
+    return redirect(url_for("home.index"))
 
 
 @transactions_bp.route("/extend", methods=["POST"])

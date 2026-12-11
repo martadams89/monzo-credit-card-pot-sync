@@ -93,11 +93,12 @@ def _set_baseline(pence):
     db.session.commit()
 
 
-def _exclude(transaction_id, when, amount=30000, state=excl.SETTLED, expires_at=None, description="ASOS.COM LTD LONDON"):
+def _exclude(transaction_id, when, amount=30000, state=excl.SETTLED, expires_at=None, description="ASOS.COM LTD LONDON",
+             partial_amount=None):
     return SqlAlchemyExclusionRepository(db).add(Exclusion(
         id=None, account_type=AMEX, card_id="card", transaction_id=transaction_id, description=description,
         amount=amount, transaction_at=when, created_at=when, expires_at=expires_at or int(time()) + 20 * DAY,
-        state=state,
+        state=state, partial_amount=partial_amount,
     ))
 
 
@@ -220,6 +221,53 @@ def test_exclusion_reaching_its_end_date_is_counted_again(ready, requests_mock):
     ((title, body),) = world.notifications()
     assert title == "ASOS.COM LTD LONDON is counted again"
     assert "reached its end date" in body
+
+
+def test_partly_excluded_order_is_partly_moved_into_the_pot(ready, requests_mock):
+    # £10 owed and in the pot; a £59.99 order is pending and the pot should cover
+    # only £32.99 of it.
+    when = int(time()) - DAY
+    _set_baseline(1000)
+    world = _World(requests_mock, pot=1000, current=10, pending=[_raw("p1", 59.99, when)])
+    _exclude("p1", when, amount=5999, state=excl.PENDING, partial_amount=2700)
+
+    sync_balance()
+
+    assert world.deposits == [3299] and world.withdrawals == []
+    (entry,) = sync_status.load()["accounts"]
+    assert (entry["card_balance"], entry["excluded"]) == (4299, 2700)
+
+
+def test_partly_excluded_charge_reaching_its_end_date_is_covered_in_full(ready, requests_mock):
+    when = int(time()) - 31 * DAY
+    _set_baseline(4299)
+    world = _World(requests_mock, pot=4299, current=69.99, settled=[_raw("s1", 59.99, when)])
+    exclusion = _exclude("s1", when, amount=5999, partial_amount=2700, expires_at=int(time()) - 1)
+
+    sync_balance()
+
+    assert world.deposits == [2700]
+    assert _get(exclusion.id).end_reason == excl.EXPIRED
+    ((_, body),) = world.notifications()
+    assert body.startswith("The £27.00 you excluded from a £59.99 charge on American Express has reached its end date")
+    assert "topped up to cover all of it" in body
+
+
+def test_refund_ends_a_partly_excluded_charge(ready, requests_mock):
+    when = int(time()) - 5 * DAY
+    _set_baseline(4299)
+    world = _World(requests_mock, pot=4299, current=10,
+                   settled=[_raw("s1", 59.99, when), _raw("r1", -59.99, when + 3 * DAY, "ASOS.COM REFUND")])
+    exclusion = _exclude("s1", when, amount=5999, partial_amount=2700)
+
+    sync_balance()
+
+    # All of it came back, so the pot no longer needs the £32.99 it covered.
+    assert world.withdrawals == [3299]
+    assert _get(exclusion.id).end_reason == excl.REFUNDED
+    ((_, body),) = world.notifications()
+    assert body == ("The £27.00 you excluded from a £59.99 charge on American Express has been refunded, "
+                    "so it no longer needs excluding.")
 
 
 def test_exclusions_are_reviewed_while_sync_is_switched_off(ready, requests_mock):

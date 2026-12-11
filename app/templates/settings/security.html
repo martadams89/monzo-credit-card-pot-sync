@@ -60,6 +60,28 @@
     </section>
 
     <section class="{{ card }}">
+        <h2 class="mb-1 text-lg font-semibold text-gray-900 dark:text-white">Confirm it's you for Transactions</h2>
+        <p class="mb-3 text-sm text-gray-500 dark:text-gray-400">
+            {% if confirm_transactions %}<span class="px-2 py-0.5 text-xs rounded bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200">On</span>
+            {% else %}<span class="px-2 py-0.5 text-xs rounded bg-gray-200 text-gray-800 dark:bg-gray-600 dark:text-gray-100">Off</span>{% endif %}
+            Excluding a charge moves money between your pot and current account. While sign in is on, the Transactions page asks for your
+            password{% if totp_enabled %} and an authenticator code{% endif %}, or a passkey, when it hasn't been used for {{ confirm_minutes }} minutes,
+            even though you stay signed in for 30 days.
+            {% if mode != 'password' %}<span class="block mt-1">This only applies once sign in is on.</span>{% endif %}
+        </p>
+        <form method="post" action="{{ url_for('security.set_confirm_transactions') }}" class="space-y-3">
+            {% if confirm_transactions %}
+            <input type="hidden" name="enabled" value="0" />
+            {{ current_password() }}
+            <button type="submit" class="{{ secondary_button }}">Turn off</button>
+            {% else %}
+            <input type="hidden" name="enabled" value="1" />
+            <button type="submit" class="{{ primary_button }}">Turn on</button>
+            {% endif %}
+        </form>
+    </section>
+
+    <section class="{{ card }}">
         <h2 class="mb-3 text-lg font-semibold text-gray-900 dark:text-white">{{ 'Change password' if password_set else 'Set a password' }}</h2>
         <form method="post" action="{{ url_for('security.set_password') }}" class="space-y-3">
             {{ current_password() }}

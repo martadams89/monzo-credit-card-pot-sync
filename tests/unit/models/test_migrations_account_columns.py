@@ -10,7 +10,8 @@ from app import create_app
 from app.extensions import db
 from app.models.account import AccountModel
 from app.models.account_repository import SqlAlchemyAccountRepository
-from app.models.migrations import ACCOUNT_COLUMNS, migrate_database
+from app.models.exclusion_repository import SqlAlchemyExclusionRepository
+from app.models.migrations import ACCOUNT_COLUMNS, EXCLUSION_COLUMNS, migrate_database
 
 NEW_COLUMNS = {
     "cooldown_hours",
@@ -131,6 +132,36 @@ def test_migration_is_idempotent(tmp_path, caplog):
         migrate_database(db)
         assert "Adding account_model" not in caplog.text
         assert NEW_COLUMNS <= set(_columns())
+
+
+def test_existing_excluded_transaction_table_gains_partial_amount(tmp_path):
+    path = tmp_path / "v1.db"
+    _legacy_database(path)
+    connection = sqlite3.connect(path)
+    # The table as the first release with exclusions created it.
+    connection.execute(
+        "CREATE TABLE excluded_transaction (id INTEGER PRIMARY KEY, account_type VARCHAR(50) NOT NULL, "
+        "card_id VARCHAR(255) NOT NULL, transaction_id VARCHAR(255) NOT NULL, provider_transaction_id VARCHAR(255), "
+        "description VARCHAR(255) NOT NULL, merchant_name VARCHAR(255), amount INTEGER NOT NULL, "
+        "transaction_at INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, "
+        "state VARCHAR(10) NOT NULL, ended_at INTEGER, end_reason VARCHAR(20), refund_transaction_id VARCHAR(255), "
+        "refund_amount INTEGER, refund_at INTEGER, refunds_after INTEGER)"
+    )
+    connection.execute(
+        "INSERT INTO excluded_transaction (id, account_type, card_id, transaction_id, description, amount, "
+        "transaction_at, created_at, expires_at, state) VALUES (1, 'American Express', 'card', 't1', 'ASOS', 30000, 1, 1, 9, 'settled')"
+    )
+    connection.commit()
+    connection.close()
+
+    app = _app(path)
+
+    with app.app_context():
+        columns = {c["name"]: c for c in inspect(db.engine).get_columns("excluded_transaction")}
+        assert set(EXCLUSION_COLUMNS) <= set(columns)
+        assert str(columns["partial_amount"]["type"]) == "INTEGER" and columns["partial_amount"]["nullable"]
+        (exclusion,) = SqlAlchemyExclusionRepository(db).active()
+        assert (exclusion.amount, exclusion.partial_amount, exclusion.excluded_pence) == (30000, None, 30000)
 
 
 def test_existing_database_gains_the_excluded_transaction_table(tmp_path):

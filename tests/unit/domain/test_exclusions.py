@@ -272,3 +272,33 @@ def test_describe_prefers_the_merchant_name_and_shortens():
     assert excl.describe(_txn(merchant_name="ASOS")) == "ASOS"
     assert excl.describe(_txn(description="X" * 50)) == "X" * 39 + "…"
     assert excl.describe(_txn(description="")) == "the charge"
+
+
+# --- part of a charge -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text, pence", [
+    ("32.99", 3299), ("£32.99", 3299), (" £1,032.5 ", 103250), ("5", 500), ("0", 0), ("0.00", 0), (".5", 50),
+    ("", None), (None, None), ("abc", None), ("-1", None), ("1.234", None), ("1e3", None), ("NaN", None), ("1.", None),
+    ("Infinity", None), ("99999999", None),
+])
+def test_parse_pounds(text, pence):
+    assert excl.parse_pounds(text) == pence
+
+
+@pytest.mark.parametrize("charge, covered, partial", [(5999, 3299, 2700), (5999, 0, None), (5999, 5998, 1)])
+def test_partial_amount_leaves_the_pot_covering_what_was_asked(charge, covered, partial):
+    assert excl.partial_amount(charge, covered) == partial
+
+
+@pytest.mark.parametrize("covered", [5999, 6000, -1])
+def test_partial_amount_cannot_cover_the_whole_charge_or_less_than_nothing(covered):
+    with pytest.raises(ValueError):
+        excl.partial_amount(5999, covered)
+
+
+def test_excluded_and_covered_pence():
+    whole = Exclusion(1, "A", "c", "t", "ASOS", 5999, 0, 0, 1)
+    part = Exclusion(2, "A", "c", "t", "ASOS", 5999, 0, 0, 1, partial_amount=2700)
+    assert (whole.excluded_pence, whole.covered_pence) == (5999, 0)
+    assert (part.excluded_pence, part.covered_pence) == (2700, 3299)

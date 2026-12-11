@@ -36,3 +36,5 @@ class ExcludedTransactionModel(db.Model):
     # Refunds from the merchant up to this time were on the card before the charge
     # was excluded and don't end it.
     refunds_after = Column(Integer, nullable=True)
+    # Pence left out when only part of the charge is excluded; NULL for all of it.
+    partial_amount = Column(Integer, nullable=True)

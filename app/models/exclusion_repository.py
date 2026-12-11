@@ -8,7 +8,7 @@ _FIELDS = [
     "id", "account_type", "card_id", "transaction_id", "description", "amount",
     "transaction_at", "created_at", "expires_at", "state", "merchant_name",
     "provider_transaction_id", "ended_at", "end_reason", "refund_transaction_id",
-    "refund_amount", "refund_at", "refunds_after",
+    "refund_amount", "refund_at", "refunds_after", "partial_amount",
 ]
 
 
@@ -81,6 +81,12 @@ class SqlAlchemyExclusionRepository:
         if card_id:
             record.card_id = card_id
         self._session.commit()
+
+    def set_partial_amount(self, exclusion_id: int, partial_amount: int | None) -> None:
+        record = self._record(exclusion_id)
+        if record is not None:
+            record.partial_amount = partial_amount
+            self._session.commit()
 
     def set_expiry(self, exclusion_id: int, expires_at: int) -> None:
         record = self._record(exclusion_id)

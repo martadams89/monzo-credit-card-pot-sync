@@ -6,9 +6,18 @@
 
 {% block content %}
 <div class="w-full max-w-screen-md">
-    <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">Transactions</h1>
+    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">Transactions</h1>
+        {% if locks %}
+        <form action="{{ url_for('transactions.lock') }}" method="post" class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+            <svg class="w-4 h-4 shrink-0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 14v3m-3-6V7a3 3 0 1 1 6 0v4m-8 0h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z"/></svg>
+            <span>Locks after {{ lock_minutes }} minutes without use</span>
+            <button type="submit" class="px-2 py-1 font-medium text-gray-700 border border-gray-300 rounded-md hover:bg-gray-100 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700">Lock now</button>
+        </form>
+        {% endif %}
+    </div>
     <p class="mt-1 mb-6 text-sm text-gray-500 dark:text-gray-400">
-        Exclude a charge you expect to get back, such as an order you plan to return, and the pot won't be topped up for it.
+        Exclude a charge you expect to get back, such as an order you plan to return, and the pot won't be topped up for it, or for the part you choose.
         It's counted again when a refund from the same merchant arrives, after {{ exclusion_days }} days, or when you include it again.
     </p>
 
@@ -30,23 +39,32 @@
                     <p class="text-xs text-gray-500 dark:text-gray-400">
                         {{ item.account_type }} &middot; {{ item.transaction_at|short_date }} &middot;
                         {% if item.state == 'missing' %}<span class="text-orange-700 dark:text-orange-300">Not on the card right now, so nothing is taken off</span>
+                        {% elif entry.waiting %}Pending, taken off once it settles
                         {% elif item.state == 'pending' %}Pending{% else %}Settled{% endif %}
+                        {% if item.partial_amount is not none %}&middot; Pot covers {{ item.covered_pence|pounds }}{% endif %}
                         &middot; Ends {{ item.expires_at|relative_time }}
                     </p>
                 </div>
-                <span class="text-sm font-semibold text-gray-900 dark:text-white">{{ item.amount|pounds }}</span>
-                <div class="flex w-full gap-2 sm:w-auto">
+                <div class="text-right">
+                    <span class="block text-sm font-semibold text-gray-900 dark:text-white">{{ item.excluded_pence|pounds }}</span>
+                    {% if item.partial_amount is not none %}<span class="block text-xs text-gray-500 dark:text-gray-400">of {{ item.amount|pounds }}</span>{% endif %}
+                </div>
+                {# The actions get a row of their own, leaving the details room. #}
+                <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:justify-end">
+                    <button type="button" class="change-amount hidden whitespace-nowrap px-3 py-1.5 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700"
+                            data-exclusion-id="{{ item.id }}" data-description="{{ item.description or 'Charge' }}" data-amount="{{ item.amount }}"
+                            data-partial="{{ item.partial_amount if item.partial_amount is not none else '' }}" data-date="{{ item.transaction_at|short_date }}">Change amount</button>
                     {% if entry.can_extend %}
-                    <form action="{{ url_for('transactions.extend') }}" method="post" class="flex-1 sm:flex-none">
+                    <form action="{{ url_for('transactions.extend') }}" method="post">
                         <input type="hidden" name="exclusion_id" value="{{ item.id }}" />
                         <input type="hidden" name="back" value="{{ back }}" />
-                        <button type="submit" class="w-full px-3 py-1.5 text-sm font-medium text-blue-700 border border-blue-700 rounded-lg hover:bg-blue-50 dark:text-blue-400 dark:border-blue-400 dark:hover:bg-gray-700">Extend {{ exclusion_days }} days</button>
+                        <button type="submit" class="w-full whitespace-nowrap px-3 py-1.5 text-sm font-medium text-blue-700 border border-blue-700 rounded-lg hover:bg-blue-50 dark:text-blue-400 dark:border-blue-400 dark:hover:bg-gray-700">Extend {{ exclusion_days }} days</button>
                     </form>
                     {% endif %}
-                    <form action="{{ url_for('transactions.include') }}" method="post" class="flex-1 sm:flex-none">
+                    <form action="{{ url_for('transactions.include') }}" method="post" class="{{ 'col-span-2' if entry.can_extend else '' }} sm:col-span-1">
                         <input type="hidden" name="exclusion_id" value="{{ item.id }}" />
                         <input type="hidden" name="back" value="{{ back }}" />
-                        <button type="submit" class="w-full px-3 py-1.5 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 focus:ring-4 focus:outline-none focus:ring-blue-300 dark:bg-blue-600 dark:hover:bg-blue-700 dark:focus:ring-blue-800">Include again</button>
+                        <button type="submit" class="w-full whitespace-nowrap px-3 py-1.5 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 focus:ring-4 focus:outline-none focus:ring-blue-300 dark:bg-blue-600 dark:hover:bg-blue-700 dark:focus:ring-blue-800">Include again</button>
                     </form>
                 </div>
             </li>
@@ -138,13 +156,18 @@
                 </div>
                 {# On a phone the action sits under the amount, leaving the description room. #}
                 <div class="flex flex-col items-end gap-1.5 shrink-0 sm:flex-row sm:items-center sm:gap-3">
-                <span class="text-sm font-medium whitespace-nowrap {% if row.excluded %}text-gray-400 line-through dark:text-gray-500{% else %}text-gray-900 dark:text-white{% endif %}">{{ amount(txn.amount) }}</span>
-                {% if row.excluded or row.can_exclude or row.wait_to_settle %}
-                <div class="flex justify-end sm:w-24">
-                    {% if row.excluded %}
+                {% set partly = row.excluded and row.exclusion.partial_amount is not none %}
+                <span class="text-sm font-medium whitespace-nowrap {% if row.excluded and not partly %}text-gray-400 line-through dark:text-gray-500{% else %}text-gray-900 dark:text-white{% endif %}">{{ amount(txn.amount) }}</span>
+                {% if row.excluded or row.can_exclude %}
+                <div class="flex justify-end sm:w-28">
+                    {% if partly %}
+                    <span class="px-2 py-0.5 text-xs whitespace-nowrap rounded bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200" title="The pot covers {{ row.exclusion.covered_pence|pounds }}">{{ row.exclusion.excluded_pence|pounds }} excluded</span>
+                    {% elif row.excluded %}
                     <span class="px-2 py-0.5 text-xs rounded bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200">Excluded</span>
                     {% elif row.can_exclude %}
-                    <form action="{{ url_for('transactions.exclude') }}" method="post">
+                    <form action="{{ url_for('transactions.exclude') }}" method="post" class="exclude-form"
+                          data-description="{{ txn.description or 'Charge' }}" data-amount="{{ txn.amount }}" data-date="{{ txn.timestamp|short_date }}"
+                          data-note="{% if row.starts_when_settled %}{{ row.account_type }} doesn't count a charge until it settles, so it's taken off from then.{% endif %}">
                         <input type="hidden" name="account_type" value="{{ row.account_type }}" />
                         <input type="hidden" name="card_id" value="{{ row.card_id }}" />
                         <input type="hidden" name="transaction_id" value="{{ txn.id }}" />
@@ -152,12 +175,10 @@
                         <button type="submit" aria-label="Exclude {{ txn.amount|pounds }} at {{ txn.description or 'this merchant' }}"
                                 class="px-2.5 py-1 text-xs sm:px-3 sm:py-1.5 sm:text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 focus:ring-4 focus:outline-none focus:ring-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700 dark:focus:ring-gray-700">Exclude</button>
                     </form>
-                    {% elif row.wait_to_settle %}
-                    <span class="text-xs text-right text-gray-500 dark:text-gray-400">Exclude once settled</span>
                     {% endif %}
                 </div>
                 {% else %}
-                <div class="hidden sm:block sm:w-24"></div>
+                <div class="hidden sm:block sm:w-28"></div>
                 {% endif %}
                 </div>
             </li>
@@ -202,6 +223,183 @@
     </section>
     {% endif %}
 </div>
+
+{# One dialog for excluding a charge and for changing how much of one is excluded. #}
+<dialog id="exclude-dialog" aria-labelledby="exclude-title"
+        class="w-[calc(100%-2rem)] max-w-md p-0 m-auto text-gray-900 bg-white rounded-lg shadow-xl dark:bg-gray-800 dark:text-white backdrop:bg-gray-900/60 dark:backdrop:bg-black/75">
+    <form method="post" id="exclude-dialog-form" class="p-5 space-y-4" novalidate>
+        <div>
+            <h3 id="exclude-title" class="text-lg font-semibold break-words"></h3>
+            <p id="exclude-subtitle" class="text-sm text-gray-500 dark:text-gray-400"></p>
+        </div>
+        <fieldset class="space-y-3">
+            <legend class="sr-only">How much to exclude</legend>
+            <label class="flex items-start gap-3 p-3 border border-gray-200 rounded-lg cursor-pointer has-[:checked]:border-blue-600 has-[:checked]:bg-blue-50 dark:border-gray-700 dark:has-[:checked]:border-blue-500 dark:has-[:checked]:bg-gray-700">
+                <input type="radio" name="how" value="all" class="mt-1 text-blue-600" checked />
+                <span>
+                    <span class="block text-sm font-medium">All of it</span>
+                    <span class="block text-sm text-gray-500 dark:text-gray-400">The pot doesn't cover any of the <span class="exclude-charge"></span>.</span>
+                </span>
+            </label>
+            <label class="flex items-start gap-3 p-3 border border-gray-200 rounded-lg cursor-pointer has-[:checked]:border-blue-600 has-[:checked]:bg-blue-50 dark:border-gray-700 dark:has-[:checked]:border-blue-500 dark:has-[:checked]:bg-gray-700">
+                <input type="radio" name="how" value="part" class="mt-1 text-blue-600" />
+                <span class="flex-1 min-w-0">
+                    <span class="block text-sm font-medium">Part of it</span>
+                    <span class="block text-sm text-gray-500 dark:text-gray-400">Say how much the pot should cover. The rest is excluded.</span>
+                    <span class="flex flex-wrap items-center gap-2 mt-2 text-sm">
+                        <span>Pot covers</span>
+                        <span class="relative">
+                            <span class="absolute inset-y-0 flex items-center text-gray-500 pointer-events-none start-0 ps-2.5 dark:text-gray-400">£</span>
+                            <input type="text" name="cover" inputmode="decimal" autocomplete="off" aria-label="Amount the pot covers, in pounds"
+                                   class="w-28 p-2 text-sm text-gray-900 border border-gray-300 rounded-lg ps-6 bg-gray-50 focus:ring-blue-500 focus:border-blue-500 dark:bg-gray-700 dark:border-gray-600 dark:text-white" />
+                        </span>
+                        <span class="text-gray-500 dark:text-gray-400">of <span class="exclude-charge"></span></span>
+                    </span>
+                    <span id="exclude-split" class="block mt-1 text-xs text-gray-500 dark:text-gray-400" aria-live="polite"></span>
+                </span>
+            </label>
+        </fieldset>
+        <p id="exclude-note" class="hidden p-2 text-sm text-orange-800 rounded-lg bg-orange-50 dark:bg-gray-700 dark:text-orange-300"></p>
+        <p id="exclude-error" class="hidden text-sm text-red-700 dark:text-red-400" role="alert"></p>
+        <div id="exclude-hidden"></div>
+        <div class="flex justify-end gap-2">
+            <button type="button" id="exclude-cancel" class="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 dark:bg-gray-800 dark:text-gray-200 dark:border-gray-600 dark:hover:bg-gray-700">Cancel</button>
+            <button type="submit" id="exclude-submit" class="px-4 py-2 text-sm font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 focus:ring-4 focus:outline-none focus:ring-blue-300 dark:bg-blue-600 dark:hover:bg-blue-700 dark:focus:ring-blue-800"></button>
+        </div>
+    </form>
+</dialog>
+
+<script>
+(function () {
+    // Exclude and Change amount open the dialog; without JavaScript, Exclude
+    // still excludes the whole charge.
+    var dialog = document.getElementById("exclude-dialog");
+    if (!dialog || typeof dialog.showModal !== "function") return;
+    var form = document.getElementById("exclude-dialog-form");
+    var cover = form.elements.cover;
+    var split = document.getElementById("exclude-split");
+    var note = document.getElementById("exclude-note");
+    var error = document.getElementById("exclude-error");
+    var hidden = document.getElementById("exclude-hidden");
+    var charge = 0;
+
+    function pounds(pence) {
+        return "£" + (pence / 100).toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    // Pence from what's typed, or null when it isn't an amount in pounds.
+    function typedPence() {
+        var text = cover.value.replace(/[£,\s]/g, "");
+        if (!/^(\d+(\.\d{1,2})?|\.\d{1,2})$/.test(text)) return null;
+        return Math.round(parseFloat(text) * 100);
+    }
+
+    function part() { return form.elements.how.value === "part"; }
+
+    function update() {
+        error.classList.add("hidden");
+        var covered = typedPence();
+        split.textContent = part() && covered !== null && covered < charge
+            ? pounds(charge - covered) + " is excluded" + (covered === 0 ? ", all of it" : "")
+            : "";
+    }
+
+    function open(options) {
+        charge = options.amount;
+        form.action = options.action;
+        document.getElementById("exclude-title").textContent = options.title;
+        document.getElementById("exclude-subtitle").textContent = options.subtitle;
+        document.getElementById("exclude-submit").textContent = options.submit;
+        Array.prototype.forEach.call(form.querySelectorAll(".exclude-charge"), function (el) { el.textContent = pounds(charge); });
+        hidden.textContent = "";
+        options.fields.forEach(function (pair) {
+            var input = document.createElement("input");
+            input.type = "hidden";
+            input.name = pair[0];
+            input.value = pair[1];
+            hidden.appendChild(input);
+        });
+        note.textContent = options.note || "";
+        note.classList.toggle("hidden", !options.note);
+        form.elements.how.value = options.covered === null ? "all" : "part";
+        cover.value = options.covered === null ? "" : (options.covered / 100).toFixed(2);
+        update();
+        dialog.showModal();
+        (part() ? cover : form.querySelector('input[name="how"]:checked')).focus();
+    }
+
+    function back() {
+        var input = document.querySelector('input[name="back"]');
+        return input ? input.value : "";
+    }
+
+    Array.prototype.forEach.call(document.querySelectorAll("form.exclude-form"), function (rowForm) {
+        rowForm.addEventListener("submit", function (event) {
+            event.preventDefault();
+            var fields = Array.prototype.map.call(rowForm.querySelectorAll('input[type="hidden"]'), function (input) {
+                return [input.name, input.name === "back" ? back() : input.value];
+            });
+            open({
+                action: rowForm.action,
+                title: "Exclude " + rowForm.dataset.description,
+                subtitle: pounds(parseInt(rowForm.dataset.amount, 10)) + " charge on " + rowForm.dataset.date,
+                submit: "Exclude",
+                amount: parseInt(rowForm.dataset.amount, 10),
+                covered: null,
+                note: rowForm.dataset.note,
+                fields: fields
+            });
+        });
+    });
+
+    Array.prototype.forEach.call(document.querySelectorAll("button.change-amount"), function (button) {
+        button.classList.remove("hidden");
+        button.addEventListener("click", function () {
+            var amount = parseInt(button.dataset.amount, 10);
+            var partial = button.dataset.partial === "" ? null : parseInt(button.dataset.partial, 10);
+            open({
+                action: "{{ url_for('transactions.amount') }}",
+                title: "Change how much is excluded",
+                subtitle: button.dataset.description + " · " + pounds(amount) + " charge on " + button.dataset.date,
+                submit: "Save",
+                amount: amount,
+                covered: partial === null ? null : amount - partial,
+                fields: [["exclusion_id", button.dataset.exclusionId], ["back", back()]]
+            });
+        });
+    });
+
+    Array.prototype.forEach.call(form.elements.how, function (radio) { radio.addEventListener("change", function () {
+        update();
+        if (part()) cover.focus();
+    }); });
+    cover.addEventListener("input", update);
+    // Typing an amount picks "Part of it".
+    cover.addEventListener("focus", function () {
+        if (!part()) { form.elements.how.value = "part"; update(); }
+    });
+    document.getElementById("exclude-cancel").addEventListener("click", function () { dialog.close(); });
+    dialog.addEventListener("click", function (event) { if (event.target === dialog) dialog.close(); });
+
+    form.addEventListener("submit", function (event) {
+        if (!part()) {
+            // "All of it": the pot covers nothing.
+            cover.value = form.action.indexOf("/amount") !== -1 ? "0" : "";
+            return;
+        }
+        var covered = typedPence();
+        var message = covered === null ? "Enter an amount in pounds, such as 32.99."
+            : covered >= charge ? "Enter less than " + pounds(charge) + ". To cover all of it, don't exclude it."
+            : "";
+        if (message) {
+            event.preventDefault();
+            error.textContent = message;
+            error.classList.remove("hidden");
+            cover.focus();
+        }
+    });
+})();
+</script>
 
 <script>
 (function () {

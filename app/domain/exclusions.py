@@ -25,6 +25,7 @@ persistence in ``app.models.exclusion_repository``.
 import datetime
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 
 DAY = 86400
 # How long an exclusion lasts unless it is ended sooner, and how much "Extend" adds.
@@ -49,6 +50,9 @@ MISSING = "missing"
 REFUNDED = "refunded"
 EXPIRED = "expired"
 INCLUDED = "included"
+
+# An amount in pounds as typed: digits with up to two decimal places.
+_POUNDS = re.compile(r"(\d+(\.\d{1,2})?|\.\d{1,2})")
 
 # Leading words that say how a payment was taken rather than who it was paid to,
 # e.g. "PAYPAL *ASOS" or "SQ *COFFEE SHOP".
@@ -101,10 +105,24 @@ class Exclusion:
     # Refunds from the merchant made up to this time were already on the card when
     # the charge was excluded (perhaps for another order), so they don't end it.
     refunds_after: int | None = None
+    # Pence left out when only part of the charge is excluded (the pot covers the
+    # rest); None leaves out all of it. ``amount`` stays the whole charge, which is
+    # what the charge is recognised by once it settles.
+    partial_amount: int | None = None
 
     @property
     def active(self) -> bool:
         return self.ended_at is None
+
+    @property
+    def excluded_pence(self) -> int:
+        """What is taken off the card balance while the charge is counted in it."""
+        return self.amount if self.partial_amount is None else self.partial_amount
+
+    @property
+    def covered_pence(self) -> int:
+        """The part of the charge the pot still covers."""
+        return self.amount - self.excluded_pence
 
 
 @dataclass
@@ -326,6 +344,24 @@ def review(
             outcome.end_reason, outcome.counted = EXPIRED, False
         outcomes.append(outcome)
     return outcomes
+
+
+def parse_pounds(text) -> int | None:
+    """Whole pence from an amount typed in pounds, such as "32.99", "£1,032" or
+    "5". None for anything else, including negative amounts and fractions of a penny."""
+    cleaned = str(text or "").strip().replace("£", "").replace(",", "").replace(" ", "")
+    if not _POUNDS.fullmatch(cleaned):
+        return None
+    pounds = Decimal(cleaned)
+    return int(pounds * 100) if pounds <= 10_000_000 else None
+
+
+def partial_amount(charge: int, covered: int) -> int | None:
+    """The ``partial_amount`` that leaves the pot covering ``covered`` pence of a
+    ``charge``: None (all of it left out) when it covers nothing."""
+    if not 0 <= covered < charge:
+        raise ValueError("the pot can cover from nothing up to less than the whole charge")
+    return charge - covered if covered else None
 
 
 def new_expiry(now: int, transaction_at: int) -> int:

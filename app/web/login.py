@@ -95,6 +95,43 @@ def two_factor():
     return redirect(target)
 
 
+@login_bp.route("/login/confirm", methods=["GET", "POST"])
+def confirm():
+    """Confirm it's you before using a page that can move money (see app.security).
+    Only reachable signed in; a passkey confirms through the passkey sign in."""
+    if "next" not in session:
+        session["next"] = url_for("transactions.index")
+    if not security.confirmation_required() or (request.method == "GET" and security.recently_confirmed()):
+        return redirect(_safe_next())
+
+    totp = security.totp_enabled()
+    has_passkeys = db.session.query(PasskeyModel.id).first() is not None
+
+    def page(status=200):
+        return render_template(
+            "login/confirm.html", totp=totp, has_passkeys=has_passkeys, minutes=security.CONFIRM_SECONDS // 60,
+        ), status
+
+    if request.method == "GET":
+        return page()
+
+    locked = _locked_out_message()
+    if locked:
+        flash(locked, "error")
+        return page(429)
+    password_ok = security.check_password(request.form.get("password", ""))
+    code_ok = not totp or security.verify_totp(security.get_setting("auth_totp_secret"), request.form.get("code", ""))
+    if not (password_ok and code_ok):
+        security.record_failed_attempt()
+        flash("That password or code didn't work." if totp else "Incorrect password", "error")
+        return page(401)
+
+    security.clear_failed_attempts()
+    target = _safe_next()
+    security.sign_in()
+    return redirect(target)
+
+
 @login_bp.route("/login/passkey/options", methods=["POST"])
 def passkey_options():
     if not security.auth_required():

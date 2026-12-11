@@ -146,10 +146,29 @@ def test_recently_ended_exclusions_are_shown(test_client, seed_data, requests_mo
     assert "Reached its end date" in page and "Included again just now" in page
 
 
-def test_pending_charge_on_a_card_that_does_not_count_them_waits_to_settle(test_client, seed_data, requests_mock):
+def test_pending_charge_on_any_card_can_be_excluded(test_client, seed_data, requests_mock, sync_requests):
     _mock_card(requests_mock, provider="BARCLAYCARD", pending=[_raw("p1", 300, time())])
     page = _page(test_client)
-    assert "Exclude once settled" in page and 'value="p1"' not in page
+    assert 'value="p1"' in page
+    assert "doesn't count a charge until it settles, so it's taken off from then." in page
+
+    _post_exclude(test_client, "p1")
+
+    (saved,) = _repo().active()
+    assert saved.state == excl.PENDING
+    assert "doesn't count a charge until it settles, so it's taken off from then." in _flashes(test_client)[0]
+    # Listed as waiting, and not counted in what the pot leaves out yet.
+    text = _text(_page(test_client))
+    assert "Pending, taken off once it settles" in text
+    assert "Excluded 1 charge" in text and "not covered by the pot" not in text
+
+
+def test_pending_charge_on_a_card_that_counts_them_starts_straight_away(test_client, seed_data, requests_mock):
+    _mock_card(requests_mock, pending=[_raw("p1", 300, time())])
+    _exclude("p1", state=excl.PENDING, amount=30000)
+    text = _text(_page(test_client))
+    assert "Pending, taken off once it settles" not in text
+    assert "£300.00 not covered by the pot" in text
 
 
 def test_cards_are_named_when_a_connection_has_several(test_client, seed_data, requests_mock):
@@ -386,7 +405,6 @@ def test_exclude_a_pending_amex_charge(test_client, seed_data, requests_mock, sy
 @pytest.mark.parametrize("setup, transaction_id, message", [
     (lambda rm: _mock_card(rm, settled=[_raw("r1", -40, time())]), "r1", "Only charges can be excluded."),
     (lambda rm: _mock_card(rm), "nope", "That transaction isn't listed any more."),
-    (lambda rm: _mock_card(rm, provider="BARCLAYCARD", pending=[_raw("p1", 300, time())]), "p1", "doesn't count a charge until it has settled"),
     (lambda rm: _mock_card(rm, settled=[_raw("s1", 300, time() - 85 * DAY)]), "s1", "only be excluded for 80 days"),
     (lambda rm: rm.get(f"{TRUELAYER}/cards", status_code=500), "s1", "Couldn't load transactions from TrueLayer"),
 ])
@@ -437,6 +455,94 @@ def test_refund_already_on_the_card_does_not_end_the_new_exclusion(test_client, 
     (saved,) = _repo().active()
     assert saved.refunds_after == when + DAY
     assert "A £50.00 refund from them is already on the card" in _flashes(test_client)[0]
+
+
+# --- excluding part of a charge -----------------------------------------------------------------
+
+
+def test_exclude_part_of_a_charge(test_client, seed_data, requests_mock, sync_requests):
+    _mock_card(requests_mock, settled=[{**_raw("s1", 59.99, time() - DAY, "ASOS.COM LTD"), "merchant_name": "ASOS"}])
+
+    test_client.post("/transactions/exclude", data={
+        "account_type": AMEX, "card_id": "card", "transaction_id": "s1", "cover": "£32.99",
+    })
+
+    (saved,) = _repo().active()
+    assert (saved.amount, saved.partial_amount, saved.excluded_pence, saved.covered_pence) == (5999, 2700, 2700, 3299)
+    assert _flashes(test_client)[0].startswith("Excluded £27.00 of the £59.99 at ASOS: the pot covers the other £32.99 until")
+    assert sync_requests.modify_job.called
+
+
+@pytest.mark.parametrize("cover", ["", "0", "0.00", " "])
+def test_covering_nothing_excludes_the_whole_charge(test_client, seed_data, requests_mock, sync_requests, cover):
+    _mock_card(requests_mock, settled=[_raw("s1", 59.99, time())])
+    test_client.post("/transactions/exclude", data={
+        "account_type": AMEX, "card_id": "card", "transaction_id": "s1", "cover": cover,
+    })
+    (saved,) = _repo().active()
+    assert saved.partial_amount is None and saved.excluded_pence == 5999
+
+
+@pytest.mark.parametrize("cover, message", [
+    ("abc", "Enter how much the pot should cover in pounds"),
+    ("-1", "Enter how much the pot should cover in pounds"),
+    ("1.234", "Enter how much the pot should cover in pounds"),
+    ("59.99", "The pot can cover up to less than the whole £59.99"),
+    ("60", "The pot can cover up to less than the whole £59.99"),
+])
+def test_exclude_refuses_an_amount_it_cannot_cover(test_client, seed_data, requests_mock, sync_requests, cover, message):
+    _mock_card(requests_mock, settled=[_raw("s1", 59.99, time())])
+    response = test_client.post("/transactions/exclude", data={
+        "account_type": AMEX, "card_id": "card", "transaction_id": "s1", "cover": cover, "back": "q=asos",
+    })
+    assert _repo().active() == []
+    assert message in _flashes(test_client)[0]
+    assert response.location == "/transactions/?q=asos"
+    assert not sync_requests.modify_job.called
+
+
+def test_partly_excluded_charge_shows_what_is_left_out(test_client, seed_data, requests_mock):
+    _mock_card(requests_mock, settled=[_raw("s1", 59.99, time() - DAY)])
+    _exclude("s1", amount=5999, partial_amount=2700)
+
+    page = _page(test_client)
+    text = _text(page)
+
+    assert "£27.00 excluded" in text  # on the charge in the list, which isn't struck through
+    assert "line-through" not in page.split('data-amount="5999"')[1].split("</li>")[0]
+    assert "Pot covers £32.99" in text and "£27.00 of £59.99" in text
+    assert "Excluded 1 charge · £27.00 not covered by the pot" in text
+    assert 'data-partial="2700"' in page and 'data-amount="5999"' in page
+
+
+def test_change_amount_to_part_of_the_charge(test_client, seed_data, sync_requests):
+    exclusion = _exclude(amount=5999)
+    response = test_client.post("/transactions/amount", data={"exclusion_id": exclusion.id, "cover": "32.99", "back": "page=2"})
+    assert _repo().get(exclusion.id).partial_amount == 2700
+    assert _flashes(test_client) == ["The pot now covers £32.99 of the £59.99 at ASOS.COM LTD; £27.00 stays excluded."]
+    assert response.location == "/transactions/?page=2"
+    assert sync_requests.modify_job.called
+
+
+def test_change_amount_back_to_all_of_it(test_client, seed_data, sync_requests):
+    exclusion = _exclude(amount=5999, partial_amount=2700)
+    test_client.post("/transactions/amount", data={"exclusion_id": exclusion.id, "cover": "0"})
+    assert _repo().get(exclusion.id).partial_amount is None
+    assert _flashes(test_client) == ["All of the £59.99 at ASOS.COM LTD is excluded now."]
+
+
+@pytest.mark.parametrize("cover", ["", "lots", "59.99"])
+def test_change_amount_refuses_a_bad_amount(test_client, seed_data, sync_requests, cover):
+    exclusion = _exclude(amount=5999, partial_amount=2700)
+    test_client.post("/transactions/amount", data={"exclusion_id": exclusion.id, "cover": cover})
+    assert _repo().get(exclusion.id).partial_amount == 2700
+    assert not sync_requests.modify_job.called
+
+
+@pytest.mark.parametrize("exclusion_id", ["", "999"])
+def test_change_amount_of_an_unknown_exclusion(test_client, seed_data, exclusion_id):
+    test_client.post("/transactions/amount", data={"exclusion_id": exclusion_id, "cover": "1"})
+    assert _flashes(test_client) == ["That exclusion has already ended."]
 
 
 # --- include again and extend ----------------------------------------------------------------

@@ -26,6 +26,16 @@ def test_add_and_read_back(test_client):
     assert _repo().get(12345) is None
 
 
+def test_partial_amount_is_saved_and_can_be_changed(test_client):
+    saved = _repo().add(_new(partial_amount=12000))
+    assert _repo().get(saved.id).partial_amount == 12000
+    assert (saved.excluded_pence, saved.covered_pence) == (12000, 18000)
+
+    _repo().set_partial_amount(saved.id, None)
+    assert _repo().get(saved.id).partial_amount is None
+    _repo().set_partial_amount(12345, 100)  # unknown: nothing to change
+
+
 def test_active_lists_newest_charge_first_and_filters_by_account(test_client):
     older = _repo().add(_new(transaction_id="a", transaction_at=NOW - 5 * 86400))
     newer = _repo().add(_new(transaction_id="b", transaction_at=NOW - 86400))

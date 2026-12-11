@@ -192,25 +192,30 @@ def _exclusion_ended_message(credit_account, outcome) -> tuple[str, str]:
     exclusion = outcome.exclusion
     merchant = excl.describe(exclusion)
     amount = _pounds(exclusion.amount)
+    if exclusion.partial_amount is None:
+        what = f"The {amount} charge you excluded on {credit_account.type}"
+    else:
+        what = f"The {_pounds(exclusion.excluded_pence)} you excluded from a {amount} charge on {credit_account.type}"
     if outcome.end_reason == excl.REFUNDED:
         refunded = -outcome.refund.amount
         if refunded >= exclusion.amount:
             return (
                 f"{merchant} refund arrived",
-                f"The {amount} charge you excluded on {credit_account.type} has been refunded, so it no longer needs excluding.",
+                f"{what} has been refunded, so it no longer needs excluding.",
             )
         return (
             f"{merchant} refund arrived",
             (
-                f"{_pounds(refunded)} of the {amount} charge you excluded on {credit_account.type} has been refunded. "
-                f"The other {_pounds(exclusion.amount - refunded)} is counted again, so the pot will be topped up to cover it."
+                f"{_pounds(refunded)} of the {amount} charge at {merchant} has been refunded, so it's no longer excluded. "
+                f"The other {_pounds(exclusion.amount - refunded)} is counted again, so the pot will cover it."
             ),
         )
     return (
         f"{merchant} is counted again",
         (
-            f"The {amount} charge you excluded on {credit_account.type} has reached its end date, so the pot will be "
-            "topped up to cover it. Exclude it again on the Transactions page if you're still waiting for a refund."
+            f"{what} has reached its end date, so the pot will be topped up to cover "
+            f"{'it' if exclusion.partial_amount is None else 'all of it'}. "
+            "Exclude it again on the Transactions page if you're still waiting for a refund."
         ),
     )
 
@@ -255,11 +260,11 @@ def _save_exclusion_outcomes(credit_account, monzo_account) -> None:
             credit_account.claimed_refunds.append(exclusion)
             log.info(
                 f"{credit_account.type}: a refund of {_pounds(-outcome.refund.amount)} from {excl.describe(exclusion)} "
-                f"arrived; the excluded {_pounds(exclusion.amount)} charge is counted again"
+                f"arrived; the {_pounds(exclusion.amount)} charge it excluded {_pounds(exclusion.excluded_pence)} of is counted again"
             )
         else:
             log.info(
-                f"{credit_account.type}: the excluded {_pounds(exclusion.amount)} charge at {excl.describe(exclusion)} "
+                f"{credit_account.type}: the {_pounds(exclusion.excluded_pence)} excluded from a {_pounds(exclusion.amount)} charge at {excl.describe(exclusion)} "
                 "reached its end date and is counted again"
             )
         title, message = _exclusion_ended_message(credit_account, outcome)

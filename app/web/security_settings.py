@@ -66,6 +66,8 @@ def index():
         rp_id=security.webauthn_rp_id(),
         min_length=security.MIN_PASSWORD_LENGTH,
         passkey_password_needed=_password_confirmation_needed(),
+        confirm_transactions=security.confirm_transactions_enabled(),
+        confirm_minutes=security.CONFIRM_SECONDS // 60,
     )
 
 
@@ -109,6 +111,20 @@ def set_mode():
     else:
         session.clear()
         flash("Sign in is off. Anyone who can reach Pot Sync can use it.")
+    return redirect(url_for("security.index"))
+
+
+@security_bp.route("/transactions", methods=["POST"])
+def set_confirm_transactions():
+    turn_on = request.form.get("enabled") == "1"
+    # Turning the check off weakens sign in, so it needs the current password.
+    if not turn_on and not _current_password_ok():
+        return redirect(url_for("security.index"))
+    security.set_setting("confirm_transactions", turn_on)
+    if turn_on:
+        flash(f"Transactions now asks you to confirm it's you after {security.CONFIRM_SECONDS // 60} minutes without use.")
+    else:
+        flash("Transactions no longer asks you to confirm it's you; being signed in is enough.")
     return redirect(url_for("security.index"))
 
 

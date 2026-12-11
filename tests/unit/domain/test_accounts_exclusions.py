@@ -76,6 +76,17 @@ def test_excluded_pending_amex_charge_is_taken_off(requests_mock):
     assert (outcome.state, outcome.counted, outcome.end_reason) == (excl.PENDING, True, None)
 
 
+def test_partly_excluded_charge_takes_off_only_the_excluded_part(requests_mock):
+    when = int(time()) - DAY
+    _mock_card(requests_mock, current=1000, pending=[_raw("p1", 59.99, when)])
+    account = _account([_exclusion(transaction_id="p1", amount=5999, transaction_at=when, state=excl.PENDING,
+                                   partial_amount=2700)])
+
+    # 1000 + 59.99 pending, less the £27.00 left out: the pot covers £32.99 of it.
+    assert account.get_total_balance() == 103299
+    assert account.excluded_amount == 2700
+
+
 def test_excluded_charge_found_after_it_settles_is_still_taken_off(requests_mock):
     when = int(time()) - 2 * DAY
     _mock_card(requests_mock, current=1300, settled=[_raw("s1", 300, when + DAY)])

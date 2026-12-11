@@ -557,7 +557,7 @@ class TrueLayerAccount(Account):
             if outcome.exclusion.card_id != card_id:
                 outcome.card_id = card_id
         self.exclusion_outcomes.extend(outcomes)
-        excluded_pence = sum(o.exclusion.amount for o in outcomes if o.counted)
+        excluded_pence = sum(o.exclusion.excluded_pence for o in outcomes if o.counted)
         counted = sum(1 for o in outcomes if o.counted)
         log.info(f"{self.type} - Excluded transactions: £{excluded_pence / 100:.2f} ({counted} of {len(outcomes)} taken off the balance)")
         for outcome in outcomes:
@@ -568,7 +568,7 @@ class TrueLayerAccount(Account):
     @property
     def excluded_amount(self) -> int:
         """Pence taken off the balance for excluded transactions by the latest balance."""
-        return sum(o.exclusion.amount for o in self.exclusion_outcomes if o.counted)
+        return sum(o.exclusion.excluded_pence for o in self.exclusion_outcomes if o.counted)
 
     def get_total_balance(self, force_refresh=False) -> int:
         # If we have a cached balance and not forcing a refresh, return it without

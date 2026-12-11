@@ -5,6 +5,11 @@ already handles authentication. In "password" mode every page except the login
 pages, static files and /health needs a signed-in session. A passkey signs in on
 its own; a password needs the authenticator code too when 2FA is on.
 
+Pages that can move money (Transactions) also ask you to confirm it's you, with the
+same password and code or a passkey, once they haven't been used for a while: the
+signed-in session lasts 30 days, so this stops anyone who picks up a signed-in phone
+or computer from excluding charges. Signing in counts as confirming.
+
 If you are locked out, start the app with POT_SYNC_DISABLE_AUTH=true, then change
 the password, 2FA or passkeys under Settings > Security.
 """
@@ -41,6 +46,9 @@ PUBLIC_ENDPOINTS = {
     "login.passkey_verify",
 }
 
+# How long Transactions stays unlocked without being used, after confirming it's you.
+CONFIRM_SECONDS = 15 * 60
+
 # Failed sign-in attempts per client before sign-in is paused for that client.
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 15 * 60
@@ -76,6 +84,10 @@ def log_history_enabled() -> bool:
 
 def hide_balances() -> bool:
     return setting_on("hide_balances", False)
+
+
+def confirm_transactions_enabled() -> bool:
+    return setting_on("confirm_transactions", True)
 
 
 def auth_disabled_by_env() -> bool:
@@ -125,12 +137,33 @@ def sign_in() -> None:
     session.permanent = True
     session["authenticated"] = True
     session["auth_version"] = session_version()
+    session["confirmed_at"] = time()
     if next_url:
         session["next"] = next_url
 
 
 def is_signed_in() -> bool:
     return bool(session.get("authenticated")) and session.get("auth_version") == session_version()
+
+
+def confirmation_required() -> bool:
+    """Whether Transactions asks you to confirm it's you (sign in is on and the
+    setting hasn't been turned off)."""
+    return auth_required() and confirm_transactions_enabled()
+
+
+def recently_confirmed() -> bool:
+    confirmed_at = session.get("confirmed_at")
+    return isinstance(confirmed_at, (int, float)) and 0 <= time() - confirmed_at < CONFIRM_SECONDS
+
+
+def keep_confirmed() -> None:
+    """Restart the countdown: Transactions stays unlocked while it's being used."""
+    session["confirmed_at"] = time()
+
+
+def forget_confirmation() -> None:
+    session.pop("confirmed_at", None)
 
 
 # ---------------------------------------------------------------------------
